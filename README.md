@@ -97,7 +97,7 @@ curl -H "$H" -H 'Content-Type: application/json' localhost:8000/api/v1/calibrati
   `failed`，`error` 为 `server_restarted`。
 - **OSS 校准集前缀语义**：`object` 以 `/` 结尾即前缀，是字面前缀（`calib/` 匹配 `calib/a.png`、`calib/x/b.png`，
   不匹配 `calib2/c.png`），递归包含子「目录」；只下载图片扩展名对象；数量上限 `max_objects`（默认 2000），
-  总字节上限 `max_total_bytes`（不超过 `QS_MAX_CALIB_BYTES` 内置上限 4 GiB）。非前缀时 `object` 必须是 `.zip`，走安全解压。
+  总字节上限 `max_total_bytes`（不超过内置校准集上限 4 GiB）。非前缀时 `object` 必须是 `.zip`，走安全解压。
 - 溯源 `source` 只含 `{type, bucket?, object?, host?, path_redacted?, path?}`，**绝不含密钥或签名查询串**；
   直链仅保存 `scheme://host/path`。直链失效/无权限统一提示「下载链接已过期或无权限」，不回显 URL。
 
