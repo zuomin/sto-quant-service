@@ -47,3 +47,22 @@ def test_tensorrt_info_with_root(tmp_path):
     (tmp_path / "bin" / "trtexec").write_text("")
     info = caps.tensorrt_info(str(tmp_path))
     assert info["root_exists"] and info["trtexec"].endswith("trtexec")
+
+
+def test_tensorrt_block_with_fake_root(tmp_path):
+    from app.capabilities import tensorrt_info
+    from tests.trt_fakes import make_fake_root
+
+    root = make_fake_root(tmp_path)
+    info = tensorrt_info(str(root))
+    assert info["root_exists"] and info["trtexec_executable"] is True
+    assert info["trtexec"].endswith("bin/trtexec") and info["version"] == "8.6.1.6"
+    for k in ("python_bindings", "cuda_python", "pycuda", "gpus", "python_version"):
+        assert k in info
+
+
+def test_tensorrt_block_missing_root_never_raises(tmp_path):
+    from app.capabilities import tensorrt_info
+
+    info = tensorrt_info(str(tmp_path / "missing"))
+    assert info["root_exists"] is False and not info["trtexec_executable"]

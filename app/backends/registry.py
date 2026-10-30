@@ -29,7 +29,7 @@ class BackendRegistry:
 
 
 def build_default_registry(settings) -> BackendRegistry:
-    """注册内置后端。后续在此追加 tensorrt。"""
+    """注册内置后端。"""
     reg = BackendRegistry()
     if settings.enable_fake_backend:
         from .fake import register_fakes
@@ -41,4 +41,7 @@ def build_default_registry(settings) -> BackendRegistry:
     from .openvino_backend import OpenVinoBackend
 
     reg.register(OpenVinoBackend())
+    from .tensorrt_backend import TensorRtBackend
+
+    reg.register(TensorRtBackend(settings))
     return reg

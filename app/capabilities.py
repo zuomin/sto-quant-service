@@ -32,19 +32,43 @@ def onnxruntime_info() -> dict[str, Any]:
     return _safe(f, {"version": None, "providers": []})
 
 
-def tensorrt_info(root: str) -> dict[str, Any]:
+def _spec_found(name: str) -> bool:
+    import importlib.util
+
     def f():
+        return importlib.util.find_spec(name) is not None
+
+    return bool(_safe(f, False))
+
+
+def tensorrt_info(root: str) -> dict[str, Any]:
+    """TensorRT 环境探测（绝不抛异常；字段缺失即不可用）。"""
+    import os
+
+    base = {"root": root, "root_exists": False, "trtexec": None, "python_version": None}
+
+    def f():
+        from .backends.tensorrt_backend import probe_gpus, version_from_root
+
         r = Path(root)
         trtexec = r / "bin" / "trtexec"
         which = shutil.which("trtexec")
+        exe = str(trtexec) if trtexec.exists() else which
+        gpus = _safe(probe_gpus, [])
         return {
             "root": root,
             "root_exists": r.is_dir(),
-            "trtexec": str(trtexec) if trtexec.exists() else which,
+            "trtexec": exe,
+            "trtexec_executable": bool(exe and os.access(exe, os.X_OK)),
+            "version": _safe(lambda: version_from_root(r)),
             "python_version": _mod_version("tensorrt"),
+            "python_bindings": _spec_found("tensorrt"),
+            "cuda_python": _spec_found("cuda.cudart") or _spec_found("cuda.bindings"),
+            "pycuda": _spec_found("pycuda"),
+            "gpus": gpus,
         }
 
-    return _safe(f, {"root": root, "root_exists": False, "trtexec": None, "python_version": None})
+    return _safe(f, base)
 
 
 def openvino_info() -> dict[str, Any]:

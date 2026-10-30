@@ -43,6 +43,8 @@ class Settings:
     job_timeout_seconds: int = 7200
     allowed_model_roots: list[Path] = field(default_factory=list)
     enable_fake_backend: bool = False
+    # 仅测试用：跳过 TensorRT 任务开头的 nvidia-smi/GPU 预检（QS_SKIP_GPU_CHECK=1）
+    skip_gpu_check: bool = False
     # 校准集解压上限
     max_calib_files: int = 20000
     max_calib_bytes: int = 4 * 1024**3
@@ -71,6 +73,7 @@ class Settings:
             job_timeout_seconds=_int(env, "QS_JOB_TIMEOUT_SECONDS", 7200),
             allowed_model_roots=roots,
             enable_fake_backend=_truthy(env.get("QS_ENABLE_FAKE_BACKEND")),
+            skip_gpu_check=_truthy(env.get("QS_SKIP_GPU_CHECK")),
         )
         s.validate()
         return s

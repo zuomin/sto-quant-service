@@ -125,11 +125,12 @@ class JobContext:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        capture: list[str] | None = None,
     ) -> int:
         """运行子进程（独立进程组），输出逐行写入任务日志。
 
         取消/超时会杀掉整个进程组并抛 JobCancelled / JobTimeout；正常结束返回退出码
-        （非 0 不抛异常，由后端决定如何处理）。
+        （非 0 不抛异常，由后端决定如何处理）。传入 capture 列表时，输出行也会追加进去。
         """
         if self.is_cancelled():
             raise JobTimeout() if self.timed_out else JobCancelled()
@@ -155,7 +156,10 @@ class JobContext:
         def pump() -> None:
             assert proc.stdout is not None
             for line in proc.stdout:
-                self._log(line.rstrip("\n"))
+                text = line.rstrip("\n")
+                if capture is not None:
+                    capture.append(text)
+                self._log(text)
 
         t = threading.Thread(target=pump, daemon=True)
         t.start()
