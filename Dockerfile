@@ -30,6 +30,11 @@ RUN python3 -m pip install --no-cache-dir . \
         || (echo "WARNING: 基础镜像缺少 onnxruntime，安装 onnxruntime-gpu==1.19.2" \
             && python3 -m pip install --no-cache-dir onnxruntime-gpu==1.19.2))
 
+# OSS SDK（纯 Python）：缺失才安装，不影响已有依赖
+RUN python3 -c 'import oss2' >/dev/null 2>&1 \
+    && echo "oss2 已存在，不重装" \
+    || python3 -m pip install --no-cache-dir oss2
+
 # 仅当 import tensorrt 失败时安装随包 wheel；失败不阻断构建
 RUN bash scripts/install_tensorrt_python.sh
 

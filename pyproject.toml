@@ -20,7 +20,8 @@ dependencies = [
 [project.optional-dependencies]
 ort = ["onnxruntime"]
 openvino = ["openvino", "nncf"]
-dev = ["pytest>=7", "httpx>=0.25", "ruff>=0.1.9", "onnxruntime"]
+oss = ["oss2"]
+dev = ["pytest>=7", "httpx>=0.25", "ruff>=0.1.9", "onnxruntime", "oss2"]
 
 [project.scripts]
 sto-quant-serve = "app.cli:main"
