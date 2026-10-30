@@ -45,11 +45,11 @@
 
 ## 任务类型
 
-| type | 说明 | 状态 |
+| type | 说明 | 状态 / 验证 |
 | --- | --- | --- |
 | `onnx_qdq_ptq` | ONNX Runtime 静态量化（QDQ，CPU 后端） | 已实现，**已在 Mac（ORT 1.23.2 与 1.19.2）验证** |
-| `tensorrt_build` | trtexec / Python API 构建引擎（FP32/FP16/显式 QDQ） | 未实现（T3） |
-| `tensorrt_ptq` | TensorRT INT8 校准（PTQ） | 未实现（T3） |
+| `tensorrt_build` | trtexec 构建引擎（FP32/FP16/显式 QDQ/校准缓存，动态形状，基准，parity，层信息） | 代码完整，**仅用假 trtexec 测过，未在真实 TensorRT/GPU 上验证**（见 [docs/TENSORRT_TESTING.md](docs/TENSORRT_TESTING.md)） |
+| `tensorrt_ptq` | TensorRT Python API 隐式 INT8 校准（子进程 worker） | 代码完整，**仅用假 `tensorrt`/CUDA 模块测过，未在真实 TensorRT/GPU 上验证** |
 | `openvino_convert` | ONNX -> OpenVINO IR（FP32/FP16 压缩，CPU 后端） | 已实现，**已在 Mac 用真实 OpenVINO 2026.4.1 与 2025.2.0 验证** |
 | `openvino_ptq` | NNCF INT8 PTQ（CPU 后端） | 已实现，**已在 Mac 用 OpenVINO 2026.4.1 + NNCF 3.4.0、OpenVINO 2025.2.0 + NNCF 2.17.0 验证** |
 
@@ -101,6 +101,72 @@ curl -s -H "$H" -o model_qdq.onnx localhost:8000/api/v1/jobs/$JID/artifacts/mode
 `parity_low`…）、`parity`（每个输出的 cosine/max|diff|/mean|diff|/SQNR dB；`overall.pass`，阈值 cosine<0.98 或
 SQNR<10 dB 即 warn）、`layer_report`（`first_divergence`、`worst` 排名；不可用时 `{"available": false, "reason"}`，
 不会使任务失败）。`JobResult.summary` 是其精简版。方法与限制见 `docs/DESIGN.md`。
+
+### `tensorrt_build` / `tensorrt_ptq`（GPU 任务，走 GPU 信号量）
+
+> **状态：未经真机验证。** 全部测试使用假 `trtexec` 与假 `tensorrt`/CUDA 模块（无 GPU 的 Mac 上）。所有
+> trtexec 参数名、输出格式、JSON 形状都来自对 TensorRT 8.6 的记忆。上真机请按
+> [docs/TENSORRT_TESTING.md](docs/TENSORRT_TESTING.md) 逐项验证，并把失败时的日志贴回。
+> 目标：TensorRT 8.6.1.6（`QS_TENSORRT_ROOT`，默认 `/opt/navidia/TensorRT-8.6.1.6`）；8.6.1 官方面向
+> CUDA 11.8/12.0，跑在 CUDA 12.4 镜像上是否可用**需要验证**。
+
+任务开头预检：`<root>/bin/trtexec` 不存在 -> 失败并点名路径与 `QS_TENSORRT_ROOT`；`nvidia-smi` 不存在或无 GPU ->
+`没有可用的 GPU`（仅测试用 `QS_SKIP_GPU_CHECK=1` 跳过）。
+
+**`tensorrt_build`**（ONNX -> engine，调用 `trtexec`；`calibration_id` 可选，用作 parity 输入）
+
+| option | 默认 | 说明 |
+| --- | --- | --- |
+| `precision` | `fp16` | `fp32`/`fp16`/`int8`/`best`；`int8`/`best` 见 `int8_mode` |
+| `int8_mode` | `auto` | `auto`：模型含 Q/DQ -> 显式量化（只加 `--int8`，`fp16_fallback` 时再加 `--fp16`）；无 Q/DQ 但给了 `calibration_cache_job_id` -> 用缓存；都没有 -> 任务失败并提示改用 QDQ 模型（`onnx_qdq_ptq`）或 `tensorrt_ptq`。`explicit_qdq`：强制要求 Q/DQ。`calib_cache`：`--int8 --calib=<cache>` |
+| `fp16_fallback` | true | INT8 时同时允许 FP16 |
+| `calibration_cache_job_id` | 无 | 复用该任务产物 `calibration.cache` |
+| `min_shape` `opt_shape` `max_shape` | 无 | `{输入名: [维度]}`（单输入可用列表 + `input_name`），三者必须同时给，且 min<=opt<=max；动态输入必填，静态输入须与 ONNX 一致；渲染成 `--minShapes/--optShapes/--maxShapes=name:1x3x640x640` |
+| `workspace_mib` | 4096 | `--memPoolSize=workspace:<n>MiB` |
+| `timing_cache` | true | `data/timing_cache/<gpu-slug>-trt<ver>.cache`，按 GPU 型号 + TensorRT 版本分文件，不跨卡/版本共享 |
+| `builder_optimization_level` | 无 | 0..5，仅给定时传 |
+| `precision_constraints` | `none` | `none/obey/prefer` |
+| `layer_precisions` `layer_output_types` | 无 | `{层名: fp32/fp16/int8}`，需 `precision_constraints` 为 obey/prefer |
+| `sparsity` | `disable` | `disable/enable/force` |
+| `export_layer_info` | true | `--profilingVerbosity=detailed --exportLayerInfo` -> `layers.json`，并在报告里按精度统计层数 |
+| `verbose` | false | `--verbose` |
+| `extra_trtexec_args` | [] | **白名单**：`--noTF32 --refit --maxAuxStreams= --avgTiming= --tacticSources= --hardwareCompatibilityLevel= --versionCompatible --inputIOFormats= --outputIOFormats= --noBuilderCache`；其它一律 400 |
+| `benchmark` `benchmark_iterations` `benchmark_warmup_ms` `benchmark_duration_s` | true / 200 / 500 / 3 | 1..100000 / 0..60000 / 0..600；`trtexec --loadEngine --noDataTransfers --useSpinWait` |
+| `parity_images` `shuffle_seed` `preprocess` `input_name` | 4 / 0 / 同其它后端 / 自动 | 0 关闭 parity；有 `calibration_id` 用校准图，否则种子随机输入 |
+
+产物（平铺）：`model.engine`、`build.log`（裁剪后的 trtexec 输出）、`layers.json`、`benchmark.json`、`report.json`。
+
+**`tensorrt_ptq`**（**需要 `calibration_id`**，或 `calibration_cache_job_id` 复用缓存）：子进程
+`python -m app.backends.tensorrt_worker` 用 TensorRT Python API 构建 INT8 引擎，校准器按
+`calibration_algorithm` 选 `IInt8EntropyCalibrator2`/`MinMax`/`Entropy`/`Legacy`。device 内存用
+`cuda-python`（`from cuda import cudart` 或 `cuda.bindings.runtime`），否则 `pycuda`，都没有则报错并点名两种安装方式。
+
+| option | 默认 | 说明 |
+| --- | --- | --- |
+| `calibration_algorithm` | `entropy2` | `entropy2`/`minmax`/`entropy`/`legacy` |
+| `batch_size` | 随输入形状 | 须等于输入（静态或 opt）的 batch；不一致报错 |
+| `max_images` `shuffle_seed` | 500 / 0 | 1..100000；固定种子打乱后取前 N 张，不足一批的尾巴丢弃 |
+| 其余 | | 同 build：`workspace_mib`、`timing_cache`、`builder_optimization_level`、形状三件套、`fp16_fallback`、`export_layer_info`（用 `IEngineInspector`，best-effort）、`verbose`、`benchmark*`、`parity_images`、`preprocess`、`input_name` |
+
+产物：`model.engine`、`calibration.cache`、`layers.json`、`benchmark.json`、`report.json`、`build.log`。
+
+**报告 `report.json`** 含：`tensorrt`（目录名/库文件版本、trtexec 输出版本、Python 绑定版本）、`environment`（GPU 名称、
+compute capability、驱动、驱动支持的 CUDA 版本、nvcc 版本）、`engine`（大小、sha256、**portability**：引擎绑定 GPU 架构 +
+TensorRT 版本 + CUDA 主版本，换环境需重建）、`build`（实际命令行、trtexec 告警的中文提示）、`layers`、`benchmark`、
+`parity`（格式不认识时 `{"available": false, "reason": ...}`，不使任务失败）、`warnings`。
+
+```bash
+# 显式 QDQ（先用 onnx_qdq_ptq 生成 QDQ 模型再上传）
+curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs \
+  -d '{"type":"tensorrt_build","model_id":"<qdq-model>","options":{"precision":"int8"}}'
+# 动态形状 FP16
+curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs -d '{"type":"tensorrt_build",
+  "model_id":"<id>","options":{"min_shape":{"images":[1,3,640,640]},"opt_shape":{"images":[4,3,640,640]},
+  "max_shape":{"images":[8,3,640,640]}}}'
+# 隐式 INT8 校准
+curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs \
+  -d '{"type":"tensorrt_ptq","model_id":"<id>","calibration_id":"<cid>","options":{"calibration_algorithm":"entropy2"}}'
+```
 
 ### `openvino_convert`（`calibration_id` 可选）
 
@@ -159,6 +225,7 @@ curl -s -H "$H" -o model.xml localhost:8000/api/v1/jobs/<job_id>/artifacts/model
 | `QS_ALLOW_NO_AUTH` | 0 | 本地开发关闭鉴权 |
 | `QS_DATA_DIR` | `./data` | 模型、校准集、任务目录、SQLite |
 | `QS_TENSORRT_ROOT` | `/opt/navidia/TensorRT-8.6.1.6` | TensorRT 根目录（亦识别 `TENSORRT_ROOT`） |
+| `QS_SKIP_GPU_CHECK` | 0 | **仅测试用**：跳过 TensorRT 任务的 nvidia-smi 预检 |
 | `QS_MAX_UPLOAD_MB` | 2048 | 单次上传上限（流式限制） |
 | `QS_MAX_CONCURRENT_JOBS` | 2 | 同时运行的任务数 |
 | `QS_MAX_GPU_JOBS` | 1 | 同时占用 GPU 的任务数 |
@@ -197,6 +264,8 @@ curl -s -H "$H" "localhost:8000/api/v1/jobs/<job_id>/logs?tail=100"
 **仅能在目标镜像中验证（本机未验证）**
 - `docker build` 本身（私有镜像无法拉取，Dockerfile 未实际构建）。
 - TensorRT（trtexec、Python wheel 安装脚本在真实 wheel 上的行为）、CUDA/GPU、`nvidia-smi` 探测的真实输出。
+  `tensorrt_build`/`tensorrt_ptq` 的代码与解析器只在假 trtexec / 假 tensorrt 模块上测过（`pytest` 全绿不代表真机可用），
+  真机清单见 [docs/TENSORRT_TESTING.md](docs/TENSORRT_TESTING.md)，一键冒烟 `scripts/smoke_tensorrt.sh`。
 - 镜像内 OpenVINO / NNCF 的实际版本与可用性。OpenVINO 后端只在 macOS arm64 CPU 上验证过 2026.4.1 与 2025.2.0；
   2023.3 / 2024.0 / 2024.6 / 2025.0 的 macOS wheel 在本机（macOS 26）无法加载（dyld `__LINKEDIT` 错误），legacy
   （`openvino.tools.mo`）路径仅用假模块单测，未用真实旧版本跑过；GPU/NPU 插件、`target_device=gpu/npu` 未验证。

@@ -184,34 +184,39 @@ def version_from_root(root: str | Path) -> str | None:
 
 
 def probe_gpus() -> list[dict[str, str]]:
-    """nvidia-smi 查询，尽力而为；没有则返回 []。"""
+    """nvidia-smi 查询，尽力而为；没有则返回 []。旧驱动不认识 compute_cap 时退回不带它的查询。"""
     exe = shutil.which("nvidia-smi")
     if not exe:
         return []
-    try:
-        out = subprocess.run(
-            [
-                exe,
-                "--query-gpu=name,compute_cap,driver_version,memory.total",
-                "--format=csv,noheader",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except Exception:  # noqa: BLE001
-        return []
-    if out.returncode != 0:
-        return []
-    gpus = []
-    for line in out.stdout.strip().splitlines():
-        p = [x.strip() for x in line.split(",")]
-        if len(p) >= 4:
-            gpus.append(
-                {"name": p[0], "compute_cap": p[1], "driver_version": p[2], "memory_total": p[3]}
+
+    def query(fields: str) -> list[list[str]] | None:
+        try:
+            out = subprocess.run(
+                [exe, f"--query-gpu={fields}", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             )
-    return gpus
+        except Exception:  # noqa: BLE001
+            return None
+        if out.returncode != 0:
+            return None
+        return [[x.strip() for x in ln.split(",")] for ln in out.stdout.strip().splitlines()]
+
+    rows = query("name,compute_cap,driver_version,memory.total")
+    if rows is not None:
+        return [
+            {"name": p[0], "compute_cap": p[1], "driver_version": p[2], "memory_total": p[3]}
+            for p in rows
+            if len(p) >= 4
+        ]
+    rows = query("name,driver_version,memory.total") or []
+    return [
+        {"name": p[0], "compute_cap": "", "driver_version": p[1], "memory_total": p[2]}
+        for p in rows
+        if len(p) >= 3
+    ]
 
 
 def cuda_driver_api_version() -> str | None:
@@ -816,7 +821,8 @@ class TensorRtBackend:
         }
         spec_path = ctx.workdir / "worker_spec.json"
         spec_path.write_text(json.dumps(spec), "utf-8")
-        rc = ctx.run_subprocess(worker_cmd(spec_path), env=_env_for_worker(), capture=lines)
+        wenv = {**_env_for_worker(), **trt_env(self.settings.tensorrt_root)}
+        rc = ctx.run_subprocess(worker_cmd(spec_path), env=wenv, capture=lines)
         res_path = Path(spec["result"])
         wres = json.loads(res_path.read_text("utf-8")) if res_path.exists() else {}
         if rc != 0 or not wres.get("ok"):

@@ -94,6 +94,44 @@ NNCF 可选；`openvino_ptq` 在 validate 阶段检查，缺失给出安装提�
 
 **parity**：ORT 浮点（CPU，无图优化）对 IR；PTQ 用校准图片属样本内对比，真实精度需要独立验证集。
 
+## TensorRT（T4，`tensorrt_build` / `tensorrt_ptq`）
+
+> 状态：只在假 trtexec / 假 tensorrt 模块上测过，未经真机验证（见 docs/TENSORRT_TESTING.md「已知未验证假设」）。
+
+**trtexec 与 Python API 分工**：`tensorrt_build` 走 trtexec 子进程——参数面最全（精度约束、逐层精度、timing cache、
+稀疏、layer info 一条命令搞定），输出可解析，且进程组可被 `ctx.run_subprocess` 杀掉。隐式 INT8 校准需要自定义校准器
+（喂预处理后的图片、读写 cache），trtexec 只能吃现成的 cache，所以 `tensorrt_ptq` 走 Python API。两者之后共用同一套
+`trtexec --loadEngine` 的基准/parity，保证口径一致；PTQ 路径的层信息改用 worker 内的 `IEngineInspector`（best-effort）。
+
+**worker 隔离**：校准构建放进 `python -m app.backends.tensorrt_worker spec.json`，与 OpenVINO 一致——隔离 CUDA 上下文
+（崩溃/显存泄漏不拖垮服务），取消/超时杀整个进程组。`tensorrt` 与 CUDA 绑定在 worker 内才 import，所以主进程和
+Mac 上的测试都不需要它们；测试用注入 `sys.modules` 的假模块验证流程。CUDA 显存通过一个小抽象（`cuda-python` 的
+`cudart`，新旧两种导入路径，其次 `pycuda`）；两者都没有则明确报错。仅复用校准缓存时不需要显存绑定。
+
+**int8 的三条路径**：模型含 Q/DQ -> 显式量化，TensorRT 按 Q/DQ 的 scale 走，**校准器/缓存被忽略**（`Calibrator won't
+be used in explicit precision mode` 是预期告警）；无 Q/DQ 但有校准缓存 -> `--calib`；其余 -> 明确报错引导用户选
+QDQ 模型或 `tensorrt_ptq`，避免 trtexec 在没有校准时静默用随机/默认 scale 构建出精度很差的 INT8 引擎。
+
+**timing cache 的 key**：`<gpu-name-slug>-trt<版本>.cache`。timing cache 记录的是特定 GPU 上的 tactic 耗时，跨 GPU
+型号或 TensorRT 版本共享会导致错误计时甚至被 TensorRT 拒绝，因此不共享；GPU 名取自 nvidia-smi。PTQ worker 用
+`IBuilderConfig.create_timing_cache`/`set_timing_cache`/`get_timing_cache().serialize()`（best-effort，失败只记录）。
+timing cache 留在 `data/timing_cache/`，不作为产物（可能很大且与机器绑定）。
+
+**extra_trtexec_args 白名单的理由**：该选项会拼进服务器上以服务账号运行的命令行。放开任意参数意味着调用方可以覆盖
+`--saveEngine`/`--onnx`/`--loadEngine`/`--calib`/`--exportOutput` 等路径类参数（任意文件写/读）或改变服务依赖的产物。
+所以只允许少数不涉及路径的构建期开关，值限定为 `[A-Za-z0-9_.:,+*-]`；要加新参数必须显式改白名单。
+
+**为什么层信息对 QDQ 验证重要**：显式量化模型里 Q/DQ 放错位置时，TensorRT 往往不报错，只是把相关层回退到 FP16/FP32
+（日志里的 `Missing scale and zero-point` 是线索）。`layers.json`（`--exportLayerInfo`，detailed）逐层给出输出
+精度/格式，报告里按精度统计层数（`layers.by_precision`），INT8 层很少就说明 Q/DQ 不完整或融合失败；配合 onnx_qdq_ptq 的
+`layer_report` 可以定位是哪一段。
+
+**parity**：`--loadInputs=<name>:<file>` 喂原始 float32，`--exportOutput` 导出输出 JSON，与 ORT 浮点（CPU）比较。导出
+格式不认识 -> `parity.available=false` + 原因，而非任务失败。动态形状引擎在 `--loadEngine` 运行时必须带 `--shapes`（取 opt）。
+
+**可移植性**：引擎绑定 GPU 架构、TensorRT 版本（及 CUDA 主版本），报告里每个引擎都带 `portability` 说明和构建时的
+GPU/版本记录。
+
 ## 其它
 - 配置用纯标准库解析（dataclass），不依赖 pydantic-settings，减少镜像内依赖冲突面。
 - `core` 依赖不含 onnxruntime（镜像已预装 1.19.2，避免重装/替换 GPU 版）；本机通过 `dev` extra 安装。
