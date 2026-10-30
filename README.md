@@ -50,8 +50,8 @@
 | `onnx_qdq_ptq` | ONNX Runtime 静态量化（QDQ，CPU 后端） | 已实现，**已在 Mac（ORT 1.23.2 与 1.19.2）验证** |
 | `tensorrt_build` | trtexec / Python API 构建引擎（FP32/FP16/显式 QDQ） | 未实现（T3） |
 | `tensorrt_ptq` | TensorRT INT8 校准（PTQ） | 未实现（T3） |
-| `openvino_convert` | ONNX -> IR，FP16 压缩 | 未实现（T4） |
-| `openvino_ptq` | NNCF INT8 PTQ | 未实现（T4） |
+| `openvino_convert` | ONNX -> OpenVINO IR（FP32/FP16 压缩，CPU 后端） | 已实现，**已在 Mac 用真实 OpenVINO 2026.4.1 与 2025.2.0 验证** |
+| `openvino_ptq` | NNCF INT8 PTQ（CPU 后端） | 已实现，**已在 Mac 用 OpenVINO 2026.4.1 + NNCF 3.4.0、OpenVINO 2025.2.0 + NNCF 2.17.0 验证** |
 
 测试用的 `fake` / `fake_gpu` 仅在 `QS_ENABLE_FAKE_BACKEND=1` 时注册。
 
@@ -102,6 +102,55 @@ curl -s -H "$H" -o model_qdq.onnx localhost:8000/api/v1/jobs/$JID/artifacts/mode
 SQNR<10 dB 即 warn）、`layer_report`（`first_divergence`、`worst` 排名；不可用时 `{"available": false, "reason"}`，
 不会使任务失败）。`JobResult.summary` 是其精简版。方法与限制见 `docs/DESIGN.md`。
 
+### `openvino_convert`（`calibration_id` 可选）
+
+ONNX -> OpenVINO IR。产物（平铺）：`model.xml`、`model.bin`、`report.json`。
+转换在子进程中执行（取消/超时会杀进程组）。OpenVINO 版本在运行时探测：2023.1+ 用 modern API
+（`openvino.convert_model/save_model`），更老的用 `openvino.tools.mo` + `openvino.runtime.serialize`，
+都不可用则 400/失败并在消息里写出检测到的版本。未知 option 返回 400 并点名。
+
+| option | 默认 | 说明 |
+| --- | --- | --- |
+| `precision` | `fp16` | `fp32` / `fp16`（modern: `compress_to_fp16`；legacy: `data_type`） |
+| `input_shape` | 无 | 列表（作用于唯一/`input_name` 指定的输入）或 `{输入名: 形状}`；动态维度模型必填 |
+| `reshape_batch` | 无 | 把所有输入的 batch 设为该整数 |
+| `layout` | 无 | 如 `NCHW`；写入 IR 的输入布局 |
+| `mean_values` / `scale_values` | 无 | 长度 1 或 3；烘入 IR（`(x-mean)/scale`）。当前版本不支持则 400，不会静默忽略 |
+| `device_check` | `true` | 在 CPU 上编译 IR 并推理一次，输出含 NaN/Inf 则任务失败 |
+| `parity_images` | 8 | 给了 `calibration_id` 用校准图片，否则用固定种子随机输入；0 关闭。对比 ORT 浮点输出 vs IR |
+| `input_name` / `preprocess` / `shuffle_seed` | 同 ORT 后端 | 图像输入名、预处理（letterbox/stretch、RGB/BGR、scale/mean/std）、图片选择种子 |
+
+### `openvino_ptq`（**必须** `calibration_id`，需要 NNCF）
+
+NNCF `quantize` 生成 INT8 IR。产物：`model.xml`、`model.bin`、`report.json`。NNCF 未安装 -> 400，提示 `pip install nncf`。
+
+| option | 默认 | 说明 |
+| --- | --- | --- |
+| `preset` | `performance` | `performance` / `mixed` |
+| `subset_size` | 300 | 校准图片数，受校准集图片数限制；确定性选择（固定种子打乱取前 N） |
+| `model_type` | `none` | `none` / `transformer` |
+| `fast_bias_correction` | `true` | |
+| `ignored_scope` | 无 | `{"names": [...], "patterns": [正则...], "types": ["Add"...]}`，透传 `nncf.IgnoredScope` |
+| `target_device` | `cpu` | `cpu` / `gpu` / `npu` / `any`（仅影响 NNCF 量化配置，本机只验证了 cpu） |
+| `compress_weights_fp16` | `true` | 非量化权重以 FP16 存储（legacy API 无此能力，报告里 `compress_to_fp16_effective=false`） |
+| `benchmark_runs` | 30 | 延迟微基准次数，0 关闭 |
+| `input_shape` / `input_name` / `preprocess` / `shuffle_seed` / `parity_images` | 同上 | `parity_images` 默认 8 |
+
+报告字段（`report.json`，键排序）：`openvino{version,api}`、`nncf_version`（仅 ptq）、`options`、`input{shapes,image_input,reshape_applied}`、
+`output_names`、`model_size{onnx_bytes,xml_bytes,bin_bytes}`、`ops{total_ops,fake_quantize,int8_constants,op_types,constant_dtypes}`、
+`device_check{device,device_name,compile_ms,first_infer_ms,outputs}`、`parity{images,source,output_match_by,outputs{cosine,max_abs_diff,mean_abs_diff,sqnr_db,has_nan},overall{pass,min_cosine,min_sqnr_db,thresholds}}`
+（阈值与 ORT 后端一致：cosine<0.98 或 SQNR<10 dB 为 warn；ptq 的 parity 用校准图片，属样本内）、`warnings`、`work_seconds`、`worker`，
+ptq 另有 `calibration` 与 `benchmark{indicative_only,note,device_name,runs,float_fp32_onnx{median_ms,p90_ms},int8_ir{...},speedup_median}`。
+**benchmark 仅供参考**（单机 CPU、微型模型时 INT8 可能反而更慢）。
+
+```bash
+curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs \
+  -d '{"type":"openvino_convert","model_id":"<sha256>","calibration_id":"<id>","options":{"precision":"fp16"}}'
+curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs \
+  -d '{"type":"openvino_ptq","model_id":"<sha256>","calibration_id":"<id>","options":{"preset":"mixed","subset_size":300}}'
+curl -s -H "$H" -o model.xml localhost:8000/api/v1/jobs/<job_id>/artifacts/model.xml   # 同理 model.bin
+```
+
 ## 配置（环境变量）
 
 | 变量 | 默认 | 说明 |
@@ -148,6 +197,8 @@ curl -s -H "$H" "localhost:8000/api/v1/jobs/<job_id>/logs?tail=100"
 **仅能在目标镜像中验证（本机未验证）**
 - `docker build` 本身（私有镜像无法拉取，Dockerfile 未实际构建）。
 - TensorRT（trtexec、Python wheel 安装脚本在真实 wheel 上的行为）、CUDA/GPU、`nvidia-smi` 探测的真实输出。
-- 镜像内 OpenVINO / NNCF 的实际版本与可用性。
+- 镜像内 OpenVINO / NNCF 的实际版本与可用性。OpenVINO 后端只在 macOS arm64 CPU 上验证过 2026.4.1 与 2025.2.0；
+  2023.3 / 2024.0 / 2024.6 / 2025.0 的 macOS wheel 在本机（macOS 26）无法加载（dyld `__LINKEDIT` 错误），legacy
+  （`openvino.tools.mo`）路径仅用假模块单测，未用真实旧版本跑过；GPU/NPU 插件、`target_device=gpu/npu` 未验证。
 - 镜像内 `pip install .` 对已有 numpy/onnx 版本的影响。
 - `scripts/install_tensorrt_python.sh` 仅在 Mac 上用空目录/不匹配 wheel 验证了「不失败」路径。

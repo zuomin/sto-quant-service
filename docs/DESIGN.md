@@ -70,6 +70,30 @@ QInt8/QInt8，这里按需求文档取 uint8 激活）。显式 option 覆盖预
 可对照 `worst` 排名）；全 0 参考张量无 SQNR，跳过；任何失败只记 `available:false`。
 `excluded_nodes` 的"仍被量化"检查只对带权重算子可靠（被排除节点的输入激活可能因其他消费者带 DQ）。
 
+## OpenVINO（T3，`openvino_convert` / `openvino_ptq`）
+
+**版本容忍**（`app/ov_compat.py`）：运行时 `openvino.get_version()`（失败退到 `__version__`、`importlib.metadata`）
+取版本；API 模式 `modern`（有 `openvino.convert_model` 与 `save_model`，2023.1+）优先，其次 `legacy`
+（`openvino.tools.mo.convert_model` + `openvino.runtime.serialize`，`data_type=FP16/FP32`），都没有则
+`OvUnavailable`/400，消息含检测到的版本。modern 路径只用 `convert_model(path)` + `model.reshape(dict)` +
+`save_model(compress_to_fp16=)`，避免依赖随版本变化的 `input=` 参数形式。mean/scale 用
+`PrePostProcessor`（modern）或 `mean_values/scale_values`（legacy）；做不到时 validate 直接 400，不静默忽略。
+烘入后 IR 吃“原始”输入，parity 时给 IR 的输入是 `x*scale+mean`，保证与 ORT 浮点模型等价比较。
+NNCF 可选；`openvino_ptq` 在 validate 阶段检查，缺失给出安装提示。`IgnoredScope`、`TargetDevice` 等直接用当前 NNCF。
+
+**子进程与取消**：转换与 `nncf.quantize` 是长时间的原生调用，无法在进程内中断，因此放到
+`python -m app.backends.openvino_worker spec.json` 子进程，经 `ctx.run_subprocess` 运行；取消/超时杀进程组
+（测试验证取消在数秒内生效）。parity、device_check、基准在主进程内，阶段之间与每张图片/每次推理前轮询
+`ctx.is_cancelled()`。worker 通过 `PYTHONPATH` 指向项目根，无需安装包。
+
+**device_check**：用 `Core().compile_model(model, "CPU")` 真实编译产出的 IR 并推理一次（有校准图则用真实图），
+输出含 NaN/Inf 即失败；报告记录编译耗时与 CPU 名称。GPU/NPU 不检查。
+
+**基准**：同一输入、5 次预热后 N 次计时，比较“浮点 ONNX（OpenVINO 读入，FP32）”与 INT8 IR，报告 median/p90；
+未绑核/锁频、单输入、微型模型时调度开销占主导，因此只标注 `indicative_only`，不作验收依据。
+
+**parity**：ORT 浮点（CPU，无图优化）对 IR；PTQ 用校准图片属样本内对比，真实精度需要独立验证集。
+
 ## 其它
 - 配置用纯标准库解析（dataclass），不依赖 pydantic-settings，减少镜像内依赖冲突面。
 - `core` 依赖不含 onnxruntime（镜像已预装 1.19.2，避免重装/替换 GPU 版）；本机通过 `dev` extra 安装。

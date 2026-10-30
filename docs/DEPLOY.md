@@ -22,6 +22,16 @@ docker build -t sto-quant-service:dev \
   --build-arg OPENVINO_VERSION=2024.4.0 .
 ```
 
+固定 OpenVINO 版本：`--build-arg OPENVINO_VERSION=2025.2.0`（同时 `pip install nncf`，NNCF 版本需与 OpenVINO 配套，
+必要时手动 `pip install nncf==<对应版本>`）。查看镜像里已有的版本：
+
+```bash
+docker run --rm <镜像> python3 -c "import openvino; print(openvino.get_version())"
+```
+
+服务运行时也会在 `capabilities.environment.openvino` 给出 `version`、`api`（modern/legacy/none）、`devices`、`nncf_version`；
+2023.1 以前的版本走 legacy（需要 `openvino-dev` 提供 `openvino.tools.mo`），更老或缺失时 OpenVINO 任务会明确报错。
+
 构建时只补装缺失的东西：不重装 onnxruntime；仅当 `import tensorrt` 失败时才从
 `$QS_TENSORRT_ROOT/python/` 安装匹配 cp 标签的 wheel（`scripts/install_tensorrt_python.sh`，
 找不到只警告，不会使构建失败）。
