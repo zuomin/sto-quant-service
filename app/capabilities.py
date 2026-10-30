@@ -48,11 +48,23 @@ def tensorrt_info(root: str) -> dict[str, Any]:
 
 
 def openvino_info() -> dict[str, Any]:
-    return {
-        "version": _mod_version("openvino"),
-        "nncf": _mod_version("nncf") is not None,
-        "nncf_version": _mod_version("nncf"),
+    """OpenVINO/NNCF 探测：版本、API 模式（modern/legacy/none）、可用设备；绝不抛异常。"""
+    from . import ov_compat
+
+    info = _safe(ov_compat.detect)
+    version = info.version if info else None
+    out: dict[str, Any] = {
+        "version": version,
+        "api": info.mode if info and info.installed else None,
+        "devices": _safe(ov_compat.available_devices, []) if version else [],
+        "nncf": False,
+        "nncf_version": None,
     }
+    nv = _mod_version("nncf")
+    out["nncf"], out["nncf_version"] = nv is not None, nv
+    if info and info.reason and info.installed:
+        out["reason"] = info.reason
+    return out
 
 
 def gpu_info() -> list[dict[str, str]] | None:
