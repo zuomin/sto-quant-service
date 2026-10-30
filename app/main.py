@@ -15,11 +15,15 @@ from . import capabilities
 from .backends.base import OptionsError
 from .backends.registry import BackendRegistry, build_default_registry
 from .config import Settings
-from .errors import ApiError, bad_request, not_found
+from .errors import ApiError, bad_request, conflict, not_found
 from .jobs.models import JobCreate
 from .jobs.runner import JobManager
 from .jobs.store import JobStore
-from .security import make_auth_dependency, resolve_under_roots, sanitize_filename
+from .security import make_auth_dependency, sanitize_filename
+from .sources import fetch, local
+from .sources.progress import Budget, DownloadCancelled
+from .sources.spec import LocalSource, parse_source
+from .sources.tasks import DownloadManager
 from .storage import CalibrationStore, ModelStore, spool_upload
 
 log = logging.getLogger("sto_quant")
@@ -96,10 +100,18 @@ def create_app(
     registry = registry or build_default_registry(settings)
     manager = JobManager(settings, store, registry, models, calibs)
     tmp_dir = data / "tmp"
+    downloads = DownloadManager(settings.max_concurrent_downloads)
+    # 启动恢复：上次进程退出时仍在下载的记录标记为失败（server_restarted），并清理残留临时文件
+    recovered = models.recover_pending() + calibs.recover_pending()
+    for leftover in tmp_dir.glob("dl-*") if tmp_dir.exists() else []:
+        leftover.unlink(missing_ok=True)
+    if recovered:
+        log.warning("启动恢复：%d 个下载记录标记为 failed(server_restarted)", recovered)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
+        downloads.shutdown()
         manager.shutdown()
 
     app = FastAPI(title="sto-quant-service", version="0.1.0", lifespan=lifespan)
@@ -155,17 +167,64 @@ def create_app(
     def _is_json(request: Request) -> bool:
         return request.headers.get("content-type", "").lower().startswith("application/json")
 
+    def _source_from_body(body: dict[str, Any]):
+        """source 优先；server_path 是 {"type":"local","path":...} 的别名。"""
+        has_src, has_sp = "source" in body, "server_path" in body
+        if has_src and has_sp:
+            raise bad_request("source 与 server_path 不能同时提供")
+        if has_src:
+            return parse_source(body["source"])
+        sp = body.get("server_path")
+        if not isinstance(sp, str) or not sp:
+            raise bad_request("缺少 source（或 server_path）")
+        return LocalSource(type="local", path=sp)
+
+    def _fail_msg(e: Exception) -> str:
+        if isinstance(e, ApiError):
+            return e.message
+        log.warning("下载失败 err=%s", type(e).__name__)  # 只记录类型，避免泄露带签名的 URL
+        return "下载失败（内部错误）"
+
     @api.post("/models")
     async def post_model(request: Request):
         if _is_json(request):
             body = await _body_json(request)
-            sp = body.get("server_path")
-            if not isinstance(sp, str) or not sp:
-                raise bad_request("缺少 server_path")
-            src = resolve_under_roots(sp, settings.allowed_model_roots)
-            if not src.is_file():
-                raise bad_request("server_path 必须是文件")
-            meta = models.add_file(src, move=False, original_name=sanitize_filename(src.name))
+            spec = _source_from_body(body)
+            if isinstance(spec, LocalSource):
+                src = local.resolve_model_file(spec, settings)
+                meta = models.add_file(
+                    src,
+                    move=False,
+                    original_name=sanitize_filename(src.name),
+                    source=local.provenance(src),
+                )
+            else:
+                prov = fetch.preflight(spec, settings, calibration=False)
+                rec = models.new_pending(prov)
+                rid = rec["id"]
+                name = sanitize_filename(fetch.basename_of(spec), "model.onnx")
+
+                def work(cancel):
+                    tmp = tmp_dir / f"dl-{rid}.onnx"
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        budget = Budget(
+                            settings.max_upload_bytes, settings.download_timeout_seconds, cancel
+                        )
+                        fetch.fetch_to_file(spec, tmp, settings, budget)
+                        m = models.add_file(tmp, move=True, original_name=name, source=prov)
+                        models.finish_pending(rid, m)
+                    except DownloadCancelled:
+                        models.delete_pending(rid)
+                    except Exception as e:  # noqa: BLE001
+                        models.fail_pending(rid, _fail_msg(e))
+                    finally:
+                        tmp.unlink(missing_ok=True)
+
+                downloads.submit(f"model:{rid}", work)
+                return JSONResponse(
+                    {"id": rid, "status": "downloading", "source": prov}, status_code=202
+                )
         else:
             form = await request.form()
             up = form.get("file")
@@ -191,32 +250,88 @@ def create_app(
             "producer",
             "original_name",
             "duplicate",
+            "duplicate_of",
+            "source",
         )
-        return {k: m[k] for k in keys if k in m}
+        out = {k: m[k] for k in keys if k in m}
+        out["id"] = m.get("id") or m.get("model_id")
+        out["status"] = m.get("status", "ready")
+        if out["status"] in ("downloading", "failed"):
+            out["error"] = m.get("error")
+        return out
+
+    def _find_model(model_id: str) -> dict[str, Any] | None:
+        m = models.get(model_id)
+        return m if m is not None else models.get_pending(model_id)
 
     @api.get("/models")
     def list_models():
-        return {"models": [_model_view(m) for m in models.list()]}
+        items = [_model_view(m) for m in models.list()]
+        items += [_model_view(r) for r in models.list_pending() if r["status"] != "ready"]
+        return {"models": items}
 
     @api.get("/models/{model_id}")
     def get_model(model_id: str):
-        m = models.get(model_id)
+        m = _find_model(model_id)
         if m is None:
             raise not_found("模型不存在")
         return _model_view(m)
 
+    @api.delete("/models/{model_id}", status_code=204)
+    def delete_model(model_id: str):
+        """取消下载 / 删除下载记录。内容寻址的已入库模型（model_id=sha256）不可删除。"""
+        rec = models.get_pending(model_id)
+        if rec is None:
+            if models.get(model_id) is not None:
+                raise conflict("已入库的模型（sha256）不支持删除")
+            raise not_found("模型不存在")
+        downloads.cancel(f"model:{model_id}")
+        models.delete_pending(model_id)
+
     # ---- calibration sets ----
+    def _calib_view(m: dict[str, Any]) -> dict[str, Any]:
+        out = {
+            "calibration_id": m["calibration_id"],
+            "id": m["calibration_id"],
+            "status": m.get("status", "ready"),
+            "images": m["images"],
+            "bytes": m["bytes"],
+            "source": m.get("source"),
+        }
+        if out["status"] in ("downloading", "failed"):
+            out["error"] = m.get("error")
+        return out
+
     @api.post("/calibration-sets")
     async def post_calibration(request: Request):
         if _is_json(request):
             body = await _body_json(request)
-            sp = body.get("server_path")
-            if not isinstance(sp, str) or not sp:
-                raise bad_request("缺少 server_path")
-            src = resolve_under_roots(sp, settings.allowed_model_roots)
-            if not src.is_dir():
-                raise bad_request("server_path 必须是目录")
-            meta = calibs.add_dir(src)
+            spec = _source_from_body(body)
+            if isinstance(spec, LocalSource):
+                src = local.resolve_calibration_path(spec, settings)
+                if src.is_dir():
+                    meta = calibs.add_dir(src, source=local.provenance(src))
+                else:
+                    meta = calibs.add_zip(src, source=local.provenance(src))
+            else:
+                prov = fetch.preflight(spec, settings, calibration=True)
+                rec = calibs.new_pending(prov)
+                cid = rec["calibration_id"]
+
+                def work(cancel):
+                    try:
+                        budget = Budget(
+                            settings.max_upload_bytes, settings.download_timeout_seconds, cancel
+                        )
+                        n, b = fetch.fetch_calibration(spec, calibs.work_dir(cid), settings, budget)
+                        calibs.finish_pending(cid, n, b)
+                    except DownloadCancelled:
+                        calibs.delete(cid)
+                    except Exception as e:  # noqa: BLE001
+                        calibs.fail_pending(cid, _fail_msg(e))
+
+                downloads.submit(f"calib:{cid}", work)
+                return JSONResponse(_calib_view(rec), status_code=202)
         else:
             form = await request.form()
             up = form.get("file")
@@ -227,16 +342,28 @@ def create_app(
                 meta = calibs.add_zip(tmp)
             finally:
                 tmp.unlink(missing_ok=True)
-        return JSONResponse(
-            {k: meta[k] for k in ("calibration_id", "images", "bytes")}, status_code=201
-        )
+        return JSONResponse(_calib_view(meta), status_code=201)
+
+    @api.get("/calibration-sets")
+    def list_calibrations():
+        return {"calibration_sets": [_calib_view(m) for m in calibs.list()]}
 
     @api.get("/calibration-sets/{cid}")
     def get_calibration(cid: str):
         m = calibs.get(cid)
         if m is None:
             raise not_found("校准集不存在")
-        return {k: m[k] for k in ("calibration_id", "images", "bytes")}
+        return _calib_view(m)
+
+    @api.delete("/calibration-sets/{cid}", status_code=204)
+    def delete_calibration(cid: str):
+        m = calibs.get(cid)
+        if m is None:
+            raise not_found("校准集不存在")
+        if m.get("status", "ready") == "ready":
+            raise conflict("已就绪的校准集不支持删除")
+        downloads.cancel(f"calib:{cid}")
+        calibs.delete(cid)
 
     # ---- jobs ----
     @api.post("/jobs", status_code=202)
@@ -244,15 +371,24 @@ def create_app(
         backend = registry.for_type(body.type)
         if backend is None:
             raise bad_request(f"未知任务类型 {body.type!r}，已注册类型: {registry.types()}")
-        if models.get(body.model_id) is None:
-            raise not_found("模型不存在")
-        if body.calibration_id and calibs.get(body.calibration_id) is None:
-            raise not_found("校准集不存在")
+        sha, rec = models.resolve_ready(body.model_id)
+        if sha is None:
+            if rec is None:
+                raise not_found("模型不存在")
+            if rec["status"] == "failed":
+                raise conflict(f"模型下载失败，无法创建任务：{rec.get('error')}")
+            raise conflict("模型尚未就绪（status=downloading），请等待下载完成")
+        if body.calibration_id:
+            cal = calibs.get(body.calibration_id)
+            if cal is None:
+                raise not_found("校准集不存在")
+            if cal.get("status", "ready") != "ready":
+                raise conflict(f"校准集尚未就绪（status={cal['status']}），请等待下载完成")
         try:
             options = backend.validate(body.type, dict(body.options))
         except OptionsError as e:
             raise bad_request(f"options 不合法: {e}") from e
-        return manager.submit(body.type, body.model_id, body.calibration_id, options)
+        return manager.submit(body.type, sha, body.calibration_id, options)
 
     @api.get("/jobs")
     def list_jobs(

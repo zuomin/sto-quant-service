@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import types
 from dataclasses import dataclass, field
 
@@ -43,6 +45,8 @@ class FakeOss:
     downloaded: list = field(default_factory=list)  # keys
     list_calls: list = field(default_factory=list)  # prefixes
     chunk: int = 4
+    gate: threading.Event | None = None  # 设置后，下载会阻塞到 gate.set()
+    started: threading.Event = field(default_factory=threading.Event)
 
     def put(self, bucket: str, key: str, data: bytes):
         self.objects[(bucket, key)] = data
@@ -87,6 +91,12 @@ def install(monkeypatch) -> FakeOss:
                 raise NoSuchKey()
             data = fake.objects[(self.name, key)]
             fake.downloaded.append(key)
+            if fake.gate is not None:
+                fake.started.set()
+                while not fake.gate.is_set():
+                    if progress_callback:
+                        progress_callback(0, len(data))  # 让取消信号得以生效
+                    time.sleep(0.01)
             with open(filename, "wb") as f:
                 done = 0
                 for i in range(0, len(data), fake.chunk):

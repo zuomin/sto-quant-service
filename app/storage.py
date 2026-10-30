@@ -115,7 +115,14 @@ class ModelStore:
     def valid_id(self, model_id: str) -> bool:
         return len(model_id) == 64 and all(c in "0123456789abcdef" for c in model_id)
 
-    def add_file(self, src: Path, *, move: bool, original_name: str) -> dict[str, Any]:
+    def add_file(
+        self,
+        src: Path,
+        *,
+        move: bool,
+        original_name: str,
+        source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """校验并入库；move=True 时源文件被移动（上传临时文件）。重复内容自动去重。"""
         info = onnx_info(src)
         sha = sha256_file(src)
@@ -140,6 +147,8 @@ class ModelStore:
             "sha256": sha,
             "size": target.stat().st_size,
             "original_name": original_name,
+            "status": "ready",
+            "source": source or {"type": "upload"},
             **info,
         }
         atomic_write_json(meta_path, meta)
@@ -157,6 +166,87 @@ class ModelStore:
 
     def path(self, model_id: str) -> Path:
         return self._dir(model_id) / "model.onnx"
+
+    # ---- 异步下载中的记录：id 为随机 uuid（sha256 下载完成前未知），存放在 _pending/ ----
+    @property
+    def _pending_dir(self) -> Path:
+        return self.root / "_pending"
+
+    def valid_pending_id(self, rid: str) -> bool:
+        return len(rid) == 32 and all(c in "0123456789abcdef" for c in rid)
+
+    def new_pending(self, source: dict[str, Any]) -> dict[str, Any]:
+        rid = uuid.uuid4().hex
+        rec = {"id": rid, "status": "downloading", "error": None, "source": source}
+        atomic_write_json(self._pending_dir / f"{rid}.json", rec)
+        return rec
+
+    def get_pending(self, rid: str) -> dict[str, Any] | None:
+        if not self.valid_pending_id(rid):
+            return None
+        p = self._pending_dir / f"{rid}.json"
+        try:
+            return json.loads(p.read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def finish_pending(self, rid: str, meta: dict[str, Any]) -> None:
+        """下载完成：记录指向内容寻址 blob；若 blob 早已存在则标记 duplicate_of。"""
+        rec = self.get_pending(rid)
+        if rec is None:  # 已被 DELETE
+            return
+        rec.update(
+            status="ready",
+            error=None,
+            model_id=meta["sha256"],
+            sha256=meta["sha256"],
+            size=meta["size"],
+            original_name=meta.get("original_name"),
+            inputs=meta.get("inputs", []),
+            outputs=meta.get("outputs", []),
+            opset=meta.get("opset"),
+            producer=meta.get("producer"),
+            duplicate_of=meta["sha256"] if meta.get("duplicate") else None,
+        )
+        atomic_write_json(self._pending_dir / f"{rid}.json", rec)
+
+    def fail_pending(self, rid: str, error: str) -> None:
+        rec = self.get_pending(rid)
+        if rec is None:
+            return
+        rec.update(status="failed", error=error)
+        atomic_write_json(self._pending_dir / f"{rid}.json", rec)
+
+    def delete_pending(self, rid: str) -> None:
+        (self._pending_dir / f"{rid}.json").unlink(missing_ok=True)
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        if not self._pending_dir.exists():
+            return []
+        out = []
+        for p in sorted(self._pending_dir.glob("*.json")):
+            try:
+                out.append(json.loads(p.read_text("utf-8")))
+            except (OSError, ValueError):
+                continue
+        return out
+
+    def recover_pending(self) -> int:
+        n = 0
+        for rec in self.list_pending():
+            if rec.get("status") == "downloading":
+                self.fail_pending(rec["id"], "server_restarted")
+                n += 1
+        return n
+
+    def resolve_ready(self, model_id: str) -> tuple[str | None, dict[str, Any] | None]:
+        """任务引用的 model_id（sha256 或下载记录 id）-> (sha256 或 None, 记录或 None)。"""
+        if self.valid_id(model_id):
+            return (model_id, None) if self.get(model_id) else (None, None)
+        rec = self.get_pending(model_id)
+        if rec is None:
+            return None, None
+        return (rec.get("model_id") if rec["status"] == "ready" else None), rec
 
     def list(self) -> list[dict[str, Any]]:
         out = []
@@ -185,14 +275,79 @@ class CalibrationStore:
         p = self.root / cid / "meta.json"
         return json.loads(p.read_text("utf-8")) if p.exists() else None
 
-    def _finish(self, cid: str, tmp_root: Path, images: int, nbytes: int, src: str) -> dict:
+    def _finish(
+        self, cid: str, tmp_root: Path, images: int, nbytes: int, src: dict[str, Any]
+    ) -> dict:
         final = self.root / cid
         os.replace(tmp_root, final)
-        meta = {"calibration_id": cid, "images": images, "bytes": nbytes, "source": src}
+        meta = {
+            "calibration_id": cid,
+            "id": cid,
+            "status": "ready",
+            "error": None,
+            "images": images,
+            "bytes": nbytes,
+            "source": src,
+        }
         atomic_write_json(final / "meta.json", meta)
         return meta
 
-    def add_zip(self, zip_path: Path) -> dict[str, Any]:
+    # ---- 异步下载：先建 status=downloading 的记录，完成后把 work/images 换入 ----
+    def new_pending(self, source: dict[str, Any]) -> dict[str, Any]:
+        cid = uuid.uuid4().hex
+        meta = {
+            "calibration_id": cid,
+            "id": cid,
+            "status": "downloading",
+            "error": None,
+            "images": 0,
+            "bytes": 0,
+            "source": source,
+        }
+        atomic_write_json(self.root / cid / "meta.json", meta)
+        return meta
+
+    def work_dir(self, cid: str) -> Path:
+        return self.root / cid / ".work"
+
+    def finish_pending(self, cid: str, images: int, nbytes: int) -> None:
+        meta = self.get(cid)
+        if meta is None:  # 已被 DELETE
+            return
+        os.replace(self.work_dir(cid) / "images", self.root / cid / "images")
+        shutil.rmtree(self.work_dir(cid), ignore_errors=True)
+        meta.update(status="ready", error=None, images=images, bytes=nbytes)
+        atomic_write_json(self.root / cid / "meta.json", meta)
+
+    def fail_pending(self, cid: str, error: str) -> None:
+        meta = self.get(cid)
+        shutil.rmtree(self.work_dir(cid), ignore_errors=True)
+        if meta is None:
+            return
+        meta.update(status="failed", error=error)
+        atomic_write_json(self.root / cid / "meta.json", meta)
+
+    def delete(self, cid: str) -> None:
+        if self.valid_id(cid):
+            shutil.rmtree(self.root / cid, ignore_errors=True)
+
+    def list(self) -> list[dict[str, Any]]:
+        out = []
+        for d in sorted(self.root.iterdir()):
+            m = d / "meta.json"
+            if m.exists():
+                out.append(json.loads(m.read_text("utf-8")))
+        return out
+
+    def recover_pending(self) -> int:
+        n = 0
+        for m in self.list():
+            if m.get("status") == "downloading":
+                self.fail_pending(m["calibration_id"], "server_restarted")
+                n += 1
+        return n
+
+    def add_zip(self, zip_path: Path, source: dict[str, Any] | None = None) -> dict[str, Any]:
         cid = uuid.uuid4().hex
         tmp_root = self.root / f".tmp-{cid}"
         try:
@@ -209,9 +364,9 @@ class CalibrationStore:
         except BaseException:
             shutil.rmtree(tmp_root, ignore_errors=True)
             raise
-        return self._finish(cid, tmp_root, n, b, "zip")
+        return self._finish(cid, tmp_root, n, b, source or {"type": "upload"})
 
-    def add_dir(self, src_dir: Path) -> dict[str, Any]:
+    def add_dir(self, src_dir: Path, source: dict[str, Any] | None = None) -> dict[str, Any]:
         from .security import IMAGE_EXTS
 
         files: Iterable[Path] = sorted(
@@ -242,4 +397,6 @@ class CalibrationStore:
         except ApiError:
             shutil.rmtree(tmp_root, ignore_errors=True)
             raise
-        return self._finish(cid, tmp_root, copied, total, "server_path")
+        return self._finish(
+            cid, tmp_root, copied, total, source or {"type": "local", "path": str(src_dir)}
+        )
