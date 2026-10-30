@@ -20,6 +20,12 @@ class Budget:
         self.deadline = time.monotonic() + timeout_seconds
         self.cancel = cancel
 
+    def with_limit(self, max_bytes: int) -> Budget:
+        """共享时限与取消信号、但大小上限不同的预算。"""
+        b = Budget(max_bytes, 0, self.cancel)
+        b.deadline = self.deadline
+        return b
+
     def check(self, nbytes: int = 0) -> None:
         if self.cancel is not None and self.cancel.is_set():
             raise DownloadCancelled()

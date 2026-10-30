@@ -249,3 +249,10 @@ def submit_qdq(client, model_id, calibration_id=None, **options):
     if calibration_id:
         body["calibration_id"] = calibration_id
     return client.post("/api/v1/jobs", json=body)
+
+
+@pytest.fixture
+def fake_oss(monkeypatch):
+    from tests import fake_oss2
+
+    return fake_oss2.install(monkeypatch)
