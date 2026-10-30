@@ -29,10 +29,13 @@ class BackendRegistry:
 
 
 def build_default_registry(settings) -> BackendRegistry:
-    """注册内置后端。T2-T4 在此追加 ort / tensorrt / openvino。"""
+    """注册内置后端。T3-T4 在此追加 tensorrt / openvino。"""
     reg = BackendRegistry()
     if settings.enable_fake_backend:
         from .fake import register_fakes
 
         register_fakes(reg)
+    from .ort_qdq import OrtQdqBackend
+
+    reg.register(OrtQdqBackend())
     return reg
