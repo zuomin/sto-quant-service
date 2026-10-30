@@ -55,6 +55,27 @@ docker run -d --name quant --gpus all -p 8000:8000 \
 | `/models` | 可选，配合 `QS_ALLOWED_MODEL_ROOTS` 允许 `server_path` 注册 |
 | `/opt/navidia/TensorRT-8.6.1.6` | TensorRT（路径含 navidia 为镜像原样；可用 `QS_TENSORRT_ROOT` 覆盖） |
 
+## 3.1 OSS / 直链输入（可选）
+
+镜像已 `pip install oss2`（纯 Python）。启用 OSS 下载需在运行时提供**服务端**凭证：
+
+```bash
+docker run ... \
+  -e QS_OSS_ACCESS_KEY_ID='<RAM 子账号 AK>' -e QS_OSS_ACCESS_KEY_SECRET='<SK>' \
+  -e QS_OSS_ENDPOINT=oss-cn-shanghai.aliyuncs.com \
+  -e QS_OSS_ALLOWED_BUCKETS=my-bucket \
+  sto-quant-service:dev
+```
+
+- 使用 **STS 临时凭证**时再设 `QS_OSS_SECURITY_TOKEN`（服务不会自动刷新，临时凭证到期后需重启/重新注入）。
+- 建议用**只读 RAM 子账号**，最小权限：`oss:GetObject`（下载对象）与 `oss:ListObjects`（校准集前缀列举，
+  仅用前缀时需要），并把资源限定到具体 bucket/前缀；同时设置 `QS_OSS_ALLOWED_BUCKETS`。
+- 直链（预签名 URL）本身就是密钥：持有者在有效期内可读取对象。不要写入脚本仓库/工单/聊天，设置较短有效期。
+  服务端不会记录、存储或返回签名查询串，只保存 `scheme://host/path`。
+- 直链只允许 `https` + `QS_ALLOWED_DOWNLOAD_HOSTS`（默认 `*.aliyuncs.com`）；容器需能出网访问 OSS。
+  解析到内网地址的主机会被拒绝（内网 OSS endpoint 若需使用，请通过 `QS_OSS_ENDPOINT` + 凭证方式而非直链）。
+- 下载大小受 `QS_MAX_UPLOAD_MB` 限制；`/data/tmp` 需有足够空间容纳在途下载。
+
 ## 4. 验证
 
 ```bash

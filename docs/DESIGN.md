@@ -37,6 +37,35 @@
   只解压图片扩展名，目标文件名平铺（`a/b/c.png -> a__b__c.png`）杜绝目录冲突与越界。
 - 错误统一 `{"error": 中文}`；未捕获异常只返回「服务内部错误」，细节仅写服务端日志。
 
+## 输入来源（`app/sources/`）
+- **抽象**：`spec.py` 用 pydantic（`extra=forbid`，按 `type` 判别）定义 `local | oss | url`，`parse_source()` 负责
+  字符串自动识别（`oss://` / `https://` / 绝对路径）。`local.py` 复用 `resolve_under_roots`；`oss_object.py` 用
+  `oss2`（惰性导入）；`http_download.py` 用标准库 `http.client` 做受控直链下载；`fetch.py` 分发，
+  校准集 zip 复用 `safe_extract_zip`，OSS 前缀只拉图片。凭证只来自服务端配置，请求体出现任何未知字段（含 AK/SK）即 400。
+- **同步 vs 异步**：local 与 multipart 保持同步（201/200）；远端来源下载可能数分钟，POST 立即返回 202，
+  由 `DownloadManager`（小线程池，`QS_MAX_CONCURRENT_DOWNLOADS`）后台执行。记录是一等资源：
+  `status: downloading|ready|failed` + `error`；`POST /jobs` 对未就绪资源返回 409；`DELETE` 设置取消信号并等待收尾；
+  失败/取消不留临时文件；启动时 `downloading` 记录改为 `failed(server_restarted)`。
+  同步前置检查（凭证、bucket 白名单、URL 校验）在入队前完成，快速失败为 4xx/503。
+- **模型 id 方案**：已就绪模型仍是内容寻址，`model_id` = sha256（上传/本地/下载完成后均如此，旧客户端不变）。
+  下载中 sha256 未知，所以另有 `models/_pending/<uuid>.json` 记录；完成时写入 `model_id`/`sha256`，
+  blob 已存在则 `duplicate_of=<sha>`（blob 与其首次来源 meta 保持不变）。`POST /jobs` 同时接受 uuid 与 sha256，
+  并在任务里固化为 sha256，因此之后 uuid 记录被删除也不影响任务。
+- **SSRF 威胁模型（直链）**：攻击者能控制 URL，目标是让服务端访问内网/元数据服务（169.254.169.254）或
+  把带凭证请求发往任意主机。对策：仅 https；主机 glob 白名单（默认 `*.aliyuncs.com`）；禁止 userinfo/空白/反斜杠；
+  只允许 443；解析**全部**地址，任一为私网/回环/链路本地/组播/保留/CGNAT（含 IPv4 映射 IPv6）即拒；
+  连接固定到已校验的 IP（防 DNS rebinding；TLS 仍用原主机名校验证书与 SNI）；手动重定向 ≤3 跳且每跳重做全部检查；
+  `Accept-Encoding: identity`，不信任远端文件名；大小同时按 Content-Length 与流式计数限制；连接 10s/读 60s/总时限；
+  签名查询串永不进入日志、异常、记录、响应（错误文案不含 URL，日志只打 `scheme://host/path`，后台异常只记类型）。
+  OSS 来源中请求给定的 `endpoint`/`region` 也必须匹配同一白名单，避免把服务端 AK 签名发往他处。
+- **残余风险**：(1) 白名单 `*.aliyuncs.com` 覆盖所有阿里云客户的 bucket——任何人可在 OSS 上放文件让服务拉取，
+  建议用 `QS_OSS_ALLOWED_BUCKETS` + 自有域名白名单收紧；(2) `oss2` 内部自行解析 DNS，不受 IP 固定保护
+  （endpoint 仅限白名单域名，风险低于直链）；(3) 预签名链接是 bearer 秘密，在请求体/代理访问日志里仍会出现——
+  反向代理/网关不要记录请求体；(4) 对白名单内可信域名的 TLS 依赖系统 CA；(5) `QS_ALLOW_HTTP_DOWNLOADS=1`
+  会关闭私网拦截，只用于测试；(6) 进程内线程池，进程崩溃时由启动恢复收尾而非续传。
+- **未经真实 OSS 验证**：测试用假 `oss2` 与回环 http.server；`oss2` 的构造/迭代器签名已对照 2.19.1 检查，
+  但未对真实 OSS（含 STS、前缀列举、进度回调异常传播）做端到端验证。
+
 ## 后端插件接口
 `app/backends/base.py`：`Backend` 协议（`name`、`job_types`、`requires_gpu`、`capabilities()`、
 `validate(job_type, options)`、`run(ctx)`）。一个后端可服务多个 `job_types`（`ctx.job_type` 区分）。

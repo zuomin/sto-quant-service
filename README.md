@@ -28,11 +28,13 @@
 | --- | --- | --- |
 | GET | `/healthz` | 存活检查（免鉴权） |
 | GET | `/api/v1/capabilities` | 环境能力（onnxruntime/TensorRT/OpenVINO/NNCF/GPU）与已注册任务类型 |
-| POST | `/api/v1/models` | multipart 字段 `file` 上传 ONNX，或 JSON `{"server_path": "..."}`；按 sha256 去重 |
-| GET | `/api/v1/models`、`/api/v1/models/{id}` | 列表 / 详情（inputs、outputs、opset、producer） |
-| POST | `/api/v1/calibration-sets` | multipart zip（图片）或 JSON `{"server_path": "<目录>"}` |
-| GET | `/api/v1/calibration-sets/{id}` | 详情 `{calibration_id, images, bytes}` |
-| POST | `/api/v1/jobs` | `{type, model_id, calibration_id?, options}` -> 202 |
+| POST | `/api/v1/models` | multipart 字段 `file` 上传 ONNX，或 JSON `{"source": ...}`（见「输入来源」；`server_path` 为 local 的别名）；按 sha256 去重 |
+| GET | `/api/v1/models`、`/api/v1/models/{id}` | 列表 / 详情（status、source、inputs、outputs、opset、producer） |
+| DELETE | `/api/v1/models/{id}` | 取消下载 / 删除下载记录（已入库的 sha256 模型不可删，409） |
+| POST | `/api/v1/calibration-sets` | multipart zip（图片）或 JSON `{"source": ...}` |
+| GET | `/api/v1/calibration-sets`、`/api/v1/calibration-sets/{id}` | 列表 / 详情 `{calibration_id, status, images, bytes, source, error?}` |
+| DELETE | `/api/v1/calibration-sets/{id}` | 取消下载 / 删除失败记录（已就绪的不可删，409） |
+| POST | `/api/v1/jobs` | `{type, model_id, calibration_id?, options}` -> 202；模型/校准集未就绪 -> 409 |
 | GET | `/api/v1/jobs?status=&type=&limit=` | 任务列表 |
 | GET | `/api/v1/jobs/{id}` | 状态、时间戳、options、result、error、error_reason |
 | GET | `/api/v1/jobs/{id}/logs?tail=N` | 日志尾部（text/plain） |
@@ -42,6 +44,62 @@
 | DELETE | `/api/v1/jobs/{id}` | 删除已结束任务及其工作目录 |
 
 错误统一为 `{"error": "<中文说明>"}`；OpenAPI 文档在 `/docs`。
+
+## 输入来源（`source`）
+
+模型与校准集的 POST 除 multipart 上传外，还接受 JSON `{"source": ...}`，三种形式：
+
+| 形式 | 示例 | 说明 |
+| --- | --- | --- |
+| 本地路径 | `{"type":"local","path":"/models/a.onnx"}` | 必须在 `QS_ALLOWED_MODEL_ROOTS` 内；校准集可为图片目录或 `.zip`。**同步**，201/200 |
+| OSS bucket + object | `{"type":"oss","bucket":"my-bucket","object":"models/a.onnx"}` | 用**服务端**配置的凭证经 `oss2` 下载；可选 `endpoint`/`region`；**异步**，202 |
+| 直链 | `{"type":"url","url":"https://my-bucket.oss-cn-shanghai.aliyuncs.com/models/a.onnx?..."}` | 通常是预签名链接；**异步**，202 |
+
+字符串简写（自动识别）：`"oss://bucket/key"`、`"https://..."`、`"/abs/path"`；其它写法返回 400 并列出三种形式。
+`server_path` 等价于 `{"source":{"type":"local","path":...}}`（二者不能同时给）。**请求体里不接受任何凭证**
+（多余字段一律 400）；OSS 凭证只来自服务端环境变量。
+
+```bash
+H='Authorization: Bearer '"$QS_API_TOKEN"
+# 1) 本地路径
+curl -H "$H" -H 'Content-Type: application/json' localhost:8000/api/v1/models \
+  -d '{"source": {"type": "local", "path": "/models/yolo.onnx"}}'
+# 2) OSS（bucket + object），或简写 "oss://my-bucket/models/yolo.onnx"
+curl -H "$H" -H 'Content-Type: application/json' localhost:8000/api/v1/models \
+  -d '{"source": {"type": "oss", "bucket": "my-bucket", "object": "models/yolo.onnx"}}'
+# 3) 直链（占位示例，签名参数勿写入脚本/日志）
+curl -H "$H" -H 'Content-Type: application/json' localhost:8000/api/v1/models \
+  -d '{"source": "https://my-bucket.oss-cn-shanghai.aliyuncs.com/models/yolo.onnx?Expires=...&OSSAccessKeyId=...&Signature=..."}'
+# 校准集：OSS 前缀（object 以 / 结尾）或 .zip 对象
+curl -H "$H" -H 'Content-Type: application/json' localhost:8000/api/v1/calibration-sets \
+  -d '{"source": {"type": "oss", "bucket": "my-bucket", "object": "calib/coco/", "max_objects": 500}}'
+```
+
+异步响应与轮询（远端来源）：
+
+```jsonc
+// POST -> 202
+{"id": "3f9c...(32 hex)", "status": "downloading",
+ "source": {"type": "oss", "bucket": "my-bucket", "object": "models/yolo.onnx", "host": "oss-cn-shanghai.aliyuncs.com"}}
+// GET /api/v1/models/3f9c... -> status: downloading | ready | failed
+{"id": "3f9c...", "status": "ready", "model_id": "<sha256>", "sha256": "<sha256>", "size": 12345678,
+ "duplicate_of": null, "inputs": [...], "outputs": [...], "opset": 13, "producer": "pytorch",
+ "original_name": "yolo.onnx", "source": {...}}
+// 失败: {"id": "...", "status": "failed", "error": "OSS 对象不存在", "source": {...}}
+```
+
+- **模型 id**：上传/本地来源（同步）与以前完全一致，`model_id` = `id` = sha256。异步下载在完成前 sha256 未知，
+  先返回随机 `id`（uuid）；就绪后记录里出现 `model_id`/`sha256`。`POST /jobs` 的 `model_id` 两种都接受
+  （任务内部记录 sha256）；同内容已存在时该记录带 `duplicate_of`。以 sha256 访问 `GET /models/{sha}` 返回入库记录。
+- **校准集 id** 在创建时即固定（`calibration_id` = `id`）。
+- 未就绪（`downloading`/`failed`）的模型或校准集用于 `POST /jobs` 返回 **409**。
+- 取消：`DELETE` 一个下载中的记录会中止下载并清理临时文件；服务重启时仍为 `downloading` 的记录变为
+  `failed`，`error` 为 `server_restarted`。
+- **OSS 校准集前缀语义**：`object` 以 `/` 结尾即前缀，是字面前缀（`calib/` 匹配 `calib/a.png`、`calib/x/b.png`，
+  不匹配 `calib2/c.png`），递归包含子「目录」；只下载图片扩展名对象；数量上限 `max_objects`（默认 2000），
+  总字节上限 `max_total_bytes`（不超过 `QS_MAX_CALIB_BYTES` 内置上限 4 GiB）。非前缀时 `object` 必须是 `.zip`，走安全解压。
+- 溯源 `source` 只含 `{type, bucket?, object?, host?, path_redacted?, path?}`，**绝不含密钥或签名查询串**；
+  直链仅保存 `scheme://host/path`。直链失效/无权限统一提示「下载链接已过期或无权限」，不回显 URL。
 
 ## 任务类型
 
@@ -226,11 +284,20 @@ curl -s -H "$H" -o model.xml localhost:8000/api/v1/jobs/<job_id>/artifacts/model
 | `QS_DATA_DIR` | `./data` | 模型、校准集、任务目录、SQLite |
 | `QS_TENSORRT_ROOT` | `/opt/navidia/TensorRT-8.6.1.6` | TensorRT 根目录（亦识别 `TENSORRT_ROOT`） |
 | `QS_SKIP_GPU_CHECK` | 0 | **仅测试用**：跳过 TensorRT 任务的 nvidia-smi 预检 |
-| `QS_MAX_UPLOAD_MB` | 2048 | 单次上传上限（流式限制） |
+| `QS_MAX_UPLOAD_MB` | 2048 | 单次上传/下载（含 OSS、直链）的大小上限 |
 | `QS_MAX_CONCURRENT_JOBS` | 2 | 同时运行的任务数 |
 | `QS_MAX_GPU_JOBS` | 1 | 同时占用 GPU 的任务数 |
 | `QS_JOB_TIMEOUT_SECONDS` | 7200 | 单任务总超时 |
 | `QS_ALLOWED_MODEL_ROOTS` | 空 | 冒号分隔的服务器目录；仅这些目录下允许 `server_path` 注册（空 = 一律拒绝） |
+| `QS_OSS_ACCESS_KEY_ID` / `QS_OSS_ACCESS_KEY_SECRET` | 空 | OSS 凭证（仅服务端；建议只读 RAM 子账号） |
+| `QS_OSS_SECURITY_TOKEN` | 空 | 设置后使用 STS 临时凭证（`oss2.StsAuth`） |
+| `QS_OSS_ENDPOINT` | `oss-cn-shanghai.aliyuncs.com` | 默认 endpoint；请求里的 `endpoint`/`region` 必须也匹配下载主机白名单 |
+| `QS_OSS_ALLOWED_BUCKETS` | 空 | 逗号分隔的 bucket 白名单（空 = 凭证可读的任意 bucket） |
+| `QS_OSS_DEFAULT_BUCKET` | 空 | 请求省略 `bucket` 时使用 |
+| `QS_ALLOWED_DOWNLOAD_HOSTS` | `*.aliyuncs.com` | 直链主机白名单，逗号分隔的 glob |
+| `QS_ALLOW_HTTP_DOWNLOADS` | 0 | **仅测试用**：允许 http / 非 443 端口，并对白名单内主机跳过私网拦截 |
+| `QS_DOWNLOAD_TIMEOUT_SECONDS` | 3600 | 单次下载总时限（另有连接 10s、读 60s） |
+| `QS_MAX_CONCURRENT_DOWNLOADS` | 2 | 同时进行的后台下载数 |
 | `QS_ENABLE_FAKE_BACKEND` | 0 | 注册测试用假后端 |
 | `QS_HOST` / `QS_PORT` / `QS_LOG_LEVEL` | `0.0.0.0` / 8000 / info | 监听参数 |
 
