@@ -45,6 +45,31 @@
 注册表 `BackendRegistry` 按 job type 路由；`build_default_registry` 是后续任务追加真实后端的位置；
 假后端仅在 `QS_ENABLE_FAKE_BACKEND=1` 或测试里显式注册。
 
+## ONNX QDQ PTQ（T2，`onnx_qdq_ptq`）
+流程：`quant_pre_process`（失败则告警并回退原模型）-> 补全节点名 -> 排除计划 -> `quantize_static(QDQ)` ->
+静态分析 -> 浮点/QDQ parity -> layer report。取消靠 `ctx.is_cancelled()`（逐图片、逐阶段）。
+
+**预设依据**：TensorRT 显式量化要求权重对称 int8（zero_point=0）、推荐逐通道，激活也用对称 int8，故默认
+`tensorrt`，并让 bias 保持浮点（`QuantizeBias=False`，避免 TRT 对 int32 bias 的 DQ 处理差异）。OpenVINO/NNCF
+惯例是非对称 uint8 激活 + 对称 int8 权重。`generic` 按需求为 QUInt8/QInt8 逐张量（注意 ORT 签名默认其实是
+QInt8/QInt8，这里按需求文档取 uint8 激活）。显式 option 覆盖预设；若覆盖后与 target 冲突（如 tensorrt + uint8
+激活）不报错，但在 report.warnings 里给 `trt_asymmetric_*`。默认算子集是 ORT 默认（QLinear∪QDQ 注册表）的
+常用子集，运行时与实际支持集求交。
+
+**ORT 1.19.2 兼容**：`CalibPercentile`/`QuantizeBias` 按版本守卫；1.19.x 的 entropy/percentile 会把图输入
+张量当输出收集，其缓冲直接引用输入数组，数组被回收后出现随机 NaN（"range of [nan, nan] is not finite"），
+故校准 reader 在整个校准期间持有所有喂入数组。
+
+**Layer 报告（Layer -> Drill -> Op）**：用 `ORT_DISABLE_ALL` 会话（不融合 Q/DQ，保留逐节点语义）在浮点图
+（预处理后的图，QDQ 即由它派生）与 QDQ 图上追加中间张量为输出，对 `layer_report_images` 张图跑一遍，
+逐张量累加 SQNR/cosine，按 SQNR 升序排 `worst`，并给出拓扑序上第一个 SQNR < 20 dB 的 `first_divergence`
+（含产生它的节点 name/op_type）。匹配规则：ORT 量化保留原张量名；若存在 `QuantizeLinear(t)->DQ`，比较 DQ 输出
+（`compare_at=dq_output`，含激活量化误差）；否则同名张量（`same_name`，图输出/未插 Q/DQ 处）；其余（被融合/
+改名）计入 `unmatched`。限制：只比较 float 且 shape 可推断的张量；最多 1000 个张量（按拓扑序截断，
+`truncated=true`）；SQNR 按能量加权，少数大幅值通道会掩盖小通道误差（小模型 20 dB 阈值常不触发，
+可对照 `worst` 排名）；全 0 参考张量无 SQNR，跳过；任何失败只记 `available:false`。
+`excluded_nodes` 的"仍被量化"检查只对带权重算子可靠（被排除节点的输入激活可能因其他消费者带 DQ）。
+
 ## 其它
 - 配置用纯标准库解析（dataclass），不依赖 pydantic-settings，减少镜像内依赖冲突面。
 - `core` 依赖不含 onnxruntime（镜像已预装 1.19.2，避免重装/替换 GPU 版）；本机通过 `dev` extra 安装。

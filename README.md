@@ -47,13 +47,60 @@
 
 | type | 说明 | 状态 |
 | --- | --- | --- |
-| `onnx_qdq_ptq` | ONNX Runtime 静态量化（QDQ） | 未实现（T2） |
+| `onnx_qdq_ptq` | ONNX Runtime 静态量化（QDQ，CPU 后端） | 已实现，**已在 Mac（ORT 1.23.2 与 1.19.2）验证** |
 | `tensorrt_build` | trtexec / Python API 构建引擎（FP32/FP16/显式 QDQ） | 未实现（T3） |
 | `tensorrt_ptq` | TensorRT INT8 校准（PTQ） | 未实现（T3） |
 | `openvino_convert` | ONNX -> IR，FP16 压缩 | 未实现（T4） |
 | `openvino_ptq` | NNCF INT8 PTQ | 未实现（T4） |
 
-**T1 阶段没有任何真实任务类型**。仅测试用的 `fake` / `fake_gpu`（设置 `QS_ENABLE_FAKE_BACKEND=1` 才注册）。
+测试用的 `fake` / `fake_gpu` 仅在 `QS_ENABLE_FAKE_BACKEND=1` 时注册。
+
+### `onnx_qdq_ptq`（需要 `calibration_id`）
+
+输出 ONNX 保留原算子并插入 QuantizeLinear/DequantizeLinear 对，供 TensorRT（显式量化）、OpenVINO、ORT 融合。
+产物（平铺）：`model_qdq.onnx`、`report.json`、`calibration_summary.json`。未知 option 返回 400 并点名。
+
+| option | 默认 | 说明 |
+| --- | --- | --- |
+| `target` | `tensorrt` | 预设：`tensorrt`（act int8 对称 / weight int8 对称 / 逐通道 / bias 不量化）、`openvino`（act uint8 非对称 / weight int8 对称 / 逐通道）、`generic`（act uint8 / weight int8 / 逐张量）；下列显式项覆盖预设 |
+| `activation_type` `weight_type` | 随预设 | `int8` / `uint8` |
+| `symmetric_activation` `symmetric_weight` `per_channel` `quantize_bias` | 随预设 | 布尔 |
+| `calibrate_method` | `minmax` | `minmax` / `entropy` / `percentile` |
+| `percentile` | 99.999 | 仅 percentile，(50,100] |
+| `op_types_to_quantize` | Conv MatMul Gemm Add Mul Concat Resize MaxPool AveragePool | 必须是当前 ORT 量化注册表支持的算子（ORT 默认是其全集） |
+| `nodes_to_exclude` | [] | 精确节点名（不存在则任务失败） |
+| `exclude_regex` | [] | 正则列表，`re.search` 匹配节点名和 `op:<OpType>` |
+| `exclude_output_producers` | false | 排除直接产生图输出的节点及其前面的 Conv/MatMul/Gemm（检测头敏感层） |
+| `max_images` / `shuffle_seed` | 200 / 0 | 1..5000；固定种子打乱后取前 N 张，可复现 |
+| `input_name` | 唯一的非 initializer 输入 | 多输入必须指定；其它输入以 0 填充（需静态形状） |
+| `input_shape` | 无 | `[1,3,H,W]`；输入含动态维度时**必填**，静态维度须一致 |
+| `preprocess` | 见下 | `resize` letterbox/stretch、`color` rgb/bgr、`scale` 1/255、`mean` 0、`std` 1、`pad_value` 114、`dtype` float32 |
+| `skip_preprocess_optimization` | false | 跳过 `quant_pre_process` 的优化（仍做形状推断；失败则回退原模型并告警） |
+| `parity_images` | 16 | 浮点 vs QDQ 对比用图数（0 关闭） |
+| `layer_report` `layer_report_top_n` `layer_report_images` | true / 10 / 4 | 逐层定位 |
+
+示例：
+
+```bash
+MID=$(curl -s -H "$H" -F file=@model.onnx localhost:8000/api/v1/models | jq -r .model_id)
+CID=$(curl -s -H "$H" -F file=@calib.zip localhost:8000/api/v1/calibration-sets | jq -r .calibration_id)
+JID=$(curl -s -H "$H" -H 'content-type: application/json' localhost:8000/api/v1/jobs -d \
+  "{\"type\":\"onnx_qdq_ptq\",\"model_id\":\"$MID\",\"calibration_id\":\"$CID\",
+    \"options\":{\"target\":\"tensorrt\",\"calibrate_method\":\"percentile\",\"exclude_output_producers\":true}}" | jq -r .id)
+curl -s -H "$H" localhost:8000/api/v1/jobs/$JID            # 轮询到 succeeded
+curl -s -H "$H" -o report.json localhost:8000/api/v1/jobs/$JID/artifacts/report.json
+curl -s -H "$H" -o model_qdq.onnx localhost:8000/api/v1/jobs/$JID/artifacts/model_qdq.onnx
+```
+
+`report.json`（`sort_keys`，不含时间戳/路径，同输入两次运行逐字节一致）：`schema`、`onnxruntime_version`、
+`options`（实际生效的完整选项）、`input`、`pre_process`、`model_size`（float/qdq 字节与比值）、
+`nodes`（`quantize_linear`/`dequantize_linear` 计数，`quantized`、`excluded`（含原因）、`not_quantized_candidates`）、
+`dtypes`（激活/权重 dtype 计数、逐通道/逐张量权重数、量化 bias 数）、`nonzero_zero_points`、
+`warnings`（`code`/`severity`/`message`：`trt_asymmetric_activation`、`trt_asymmetric_weight`、
+`symmetric_*_nonzero_zp`、`qdq_scale_mismatch`（Add/Concat 输入 DQ scale 不一致）、`qdq_not_adjacent_to_compute`、
+`parity_low`…）、`parity`（每个输出的 cosine/max|diff|/mean|diff|/SQNR dB；`overall.pass`，阈值 cosine<0.98 或
+SQNR<10 dB 即 warn）、`layer_report`（`first_divergence`、`worst` 排名；不可用时 `{"available": false, "reason"}`，
+不会使任务失败）。`JobResult.summary` 是其精简版。方法与限制见 `docs/DESIGN.md`。
 
 ## 配置（环境变量）
 
