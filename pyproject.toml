@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sto-quant-service"
+version = "0.1.0"
+description = "模型量化与转换服务：ONNX QDQ / TensorRT / OpenVINO"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "python-multipart>=0.0.9",
+    "pydantic>=2",
+    "numpy",
+    "onnx",
+    "pillow",
+]
+
+[project.optional-dependencies]
+ort = ["onnxruntime"]
+openvino = ["openvino", "nncf"]
+dev = ["pytest>=7", "httpx>=0.25", "ruff>=0.1.9", "onnxruntime"]
+
+[project.scripts]
+sto-quant-serve = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
