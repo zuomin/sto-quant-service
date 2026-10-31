@@ -1,5 +1,6 @@
 import { Link, Route, Routes } from "react-router-dom";
 import { Home } from "./pages/Home";
+import { Jobs } from "./pages/Jobs";
 import { Shell } from "./pages/Shell";
 
 function Missing() {
@@ -17,6 +18,7 @@ export function App() {
   return (
     <Routes>
       <Route path="/" element={<Home />} />
+      <Route path="/jobs" element={<Jobs />} />
       <Route path="*" element={<Missing />} />
     </Routes>
   );
