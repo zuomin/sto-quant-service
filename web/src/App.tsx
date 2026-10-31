@@ -1,5 +1,6 @@
 import { Link, Route, Routes } from "react-router-dom";
 import { CalibrationSets } from "./pages/CalibrationSets";
+import { Capabilities } from "./pages/Capabilities";
 import { Home } from "./pages/Home";
 import { JobDetail } from "./pages/JobDetail";
 import { Jobs } from "./pages/Jobs";
@@ -27,6 +28,7 @@ export function App() {
       <Route path="/jobs/:id" element={<JobDetail />} />
       <Route path="/models" element={<Models />} />
       <Route path="/calibration-sets" element={<CalibrationSets />} />
+      <Route path="/capabilities" element={<Capabilities />} />
       <Route path="*" element={<Missing />} />
     </Routes>
   );
