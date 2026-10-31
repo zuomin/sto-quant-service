@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import capabilities
@@ -28,6 +31,52 @@ from .storage import CalibrationStore, ModelStore, spool_upload
 
 log = logging.getLogger("sto_quant")
 UPLOAD_PATHS = ("/api/v1/models", "/api/v1/calibration-sets")
+_RESERVED_EXACT = frozenset({"/docs", "/redoc", "/openapi.json", "/healthz"})
+
+
+def resolve_static_dir(static_dir: str | Path | None) -> Path | None:
+    """传入路径优先，其次 QS_STATIC_DIR，否则 cwd/web/dist。没有 index.html 则不托管。"""
+    if static_dir is not None:
+        root = Path(static_dir)
+    else:
+        env = os.environ.get("QS_STATIC_DIR", "").strip()
+        root = Path(env) if env else Path.cwd() / "web" / "dist"
+    if not (root / "index.html").is_file():
+        return None
+    return root
+
+
+def _is_reserved_path(path: str) -> bool:
+    if path in _RESERVED_EXACT:
+        return True
+    if path == "/api" or path.startswith("/api/"):
+        return True
+    if path.startswith("/docs/") or path.startswith("/redoc/"):
+        return True
+    return False
+
+
+def mount_static(app: FastAPI, static_dir: str | Path | None) -> None:
+    root = resolve_static_dir(static_dir)
+    if root is None:
+        return
+    assets = root / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+    index = root / "index.html"
+
+    def spa_file(path: str) -> FileResponse:
+        if _is_reserved_path(path):
+            raise StarletteHTTPException(status_code=404)
+        return FileResponse(index, media_type="text/html")
+
+    @app.get("/", include_in_schema=False)
+    def spa_root() -> FileResponse:
+        return spa_file("/")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str) -> FileResponse:
+        return spa_file("/" + full_path)
 
 
 class _BodyTooLarge(Exception):
@@ -83,7 +132,9 @@ class UploadLimitMiddleware:
 
 
 def create_app(
-    settings: Settings | None = None, registry: BackendRegistry | None = None
+    settings: Settings | None = None,
+    registry: BackendRegistry | None = None,
+    static_dir: str | Path | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
@@ -433,4 +484,5 @@ def create_app(
         manager.delete(job_id)
 
     app.include_router(api)
+    mount_static(app, static_dir)
     return app
