@@ -46,6 +46,13 @@ def test_spa_fallback_and_reserved_paths(tmp_path, make_settings):
         assert spec.status_code == 200
         assert spec.headers["content-type"].startswith("application/json")
         assert "openapi" in spec.json()
+        css = client.get("/static/docs/swagger-ui.css")
+        assert css.status_code == 200
+        assert "text/css" in css.headers["content-type"]
+        assert "spa-marker" not in css.text
+        bundle = client.get("/static/docs/swagger-ui-bundle.js")
+        assert bundle.status_code == 200
+        assert "javascript" in bundle.headers["content-type"]
         anon = TestClient(client.app)
         denied = anon.get("/api/v1/capabilities")
         assert denied.status_code == 401
@@ -54,6 +61,18 @@ def test_spa_fallback_and_reserved_paths(tmp_path, make_settings):
         posted = client.post("/jobs/abc")
         assert posted.status_code == 405
         assert "spa-marker" not in posted.text
+
+
+def test_docs_disabled_stays_json_when_spa_mounted(tmp_path, make_settings):
+    (tmp_path / "index.html").write_text(HTML, encoding="utf-8")
+    settings = make_settings(docs_enabled=False)
+    with TestClient(create_app(settings, BackendRegistry(), static_dir=tmp_path)) as client:
+        for path in ("/docs", "/redoc", "/openapi.json", "/static/docs/swagger-ui.css"):
+            response = client.get(path)
+            assert response.status_code == 404, path
+            assert response.json() == {"error": "资源不存在"}
+            assert "spa-marker" not in response.text
+        assert client.get("/").text == HTML
 
 
 def test_missing_index_does_not_mount(tmp_path, make_settings):

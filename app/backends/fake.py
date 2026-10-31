@@ -27,6 +27,28 @@ class FakeBackend:
     def capabilities(self) -> dict[str, Any]:
         return {"fake": True}
 
+    def options_schema(self, job_type: str) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "description": "测试用假任务（仅 QS_ENABLE_FAKE_BACKEND=1 时注册）",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["ok", "fail", "sleep", "spawn"],
+                    "default": "ok",
+                },
+                "seconds": {"type": "number", "minimum": 0, "default": 0.0},
+                "pidfile": {"type": "string"},
+            },
+        }
+
+    def job_type_doc(self, job_type: str) -> dict[str, Any]:
+        return {
+            "description": "测试用假任务，不做任何量化",
+            "verification": "仅测试用",
+            "requires_calibration": False,
+        }
+
     def validate(self, job_type: str, options: dict[str, Any]) -> dict[str, Any]:
         mode = options.get("mode", "ok")
         if mode not in {"ok", "fail", "sleep", "spawn"}:

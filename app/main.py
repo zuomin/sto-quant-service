@@ -6,22 +6,34 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import api_docs as D
 from . import capabilities
 from .backends.base import OptionsError
+from .backends.option_schema import defaults_of
 from .backends.registry import BackendRegistry, build_default_registry
 from .config import Settings
 from .errors import ApiError, bad_request, conflict, not_found
-from .jobs.models import JobCreate
+from .jobs.models import Job, JobCreate
 from .jobs.runner import JobManager
 from .jobs.store import JobStore
+from .schemas import (
+    ArtifactList,
+    CalibrationList,
+    CalibrationView,
+    HealthResponse,
+    JobList,
+    JobTypeList,
+    ModelList,
+    ModelView,
+)
 from .security import make_auth_dependency, sanitize_filename
 from .sources import fetch, local
 from .sources.progress import Budget, DownloadCancelled
@@ -52,6 +64,9 @@ def _is_reserved_path(path: str) -> bool:
     if path == "/api" or path.startswith("/api/"):
         return True
     if path.startswith("/docs/") or path.startswith("/redoc/"):
+        return True
+    # 离线 Swagger/ReDoc 资源挂在 /static/docs；文档关闭时也不要把它们回落到 SPA。
+    if path == "/static/docs" or path.startswith("/static/docs/"):
         return True
     return False
 
@@ -165,7 +180,20 @@ def create_app(
         downloads.shutdown()
         manager.shutdown()
 
-    app = FastAPI(title="sto-quant-service", version="0.1.0", lifespan=lifespan)
+    title = "sto-quant-service"
+    app = FastAPI(
+        title=title,
+        version=D.package_version(),
+        description=D.DESCRIPTION,
+        openapi_tags=D.OPENAPI_TAGS,
+        lifespan=lifespan,
+        docs_url=None,  # 默认 /docs、/redoc 从公网 CDN 加载资源；改为下方的离线版本
+        redoc_url=None,
+        openapi_url="/openapi.json" if settings.docs_enabled else None,
+    )
+    if settings.docs_enabled:
+        D.install_openapi(app)
+        D.install_docs_routes(app, title)
     app.state.settings = settings
     app.state.manager = manager
     app.state.registry = registry
@@ -194,14 +222,29 @@ def create_app(
         log.exception("unhandled error")
         return JSONResponse({"error": "服务内部错误"}, status_code=500)
 
-    @app.get("/healthz")
+    @app.get(
+        "/healthz",
+        tags=[D.TAG_HEALTH],
+        summary="存活检查",
+        description='进程存活即返回 `{"status": "ok"}`。**无需鉴权**，'
+        "用于容器 HEALTHCHECK / 负载均衡探针。",
+        responses={200: {"model": HealthResponse}},
+    )
     def healthz():
         return {"status": "ok"}
 
     auth = make_auth_dependency(settings.api_token, settings.allow_no_auth)
     api = APIRouter(prefix="/api/v1", dependencies=[Depends(auth)])
 
-    @api.get("/capabilities")
+    @api.get(
+        "/capabilities",
+        tags=[D.TAG_CAPS],
+        summary="查看环境能力",
+        description="同步探测并返回本机环境：Python/平台、ONNX Runtime、OpenVINO/NNCF、TensorRT"
+        "（trtexec 与 Python 绑定）、GPU（nvidia-smi）、已注册任务类型、上传/下载限制等。"
+        "探测尽力而为，不可用的组件以 `available=false` 与原因表示，不会报错。",
+        responses={200: {"description": "环境能力（字段随环境而变）"}, **D.errors(401)},
+    )
     def get_capabilities():
         return capabilities.collect(settings, registry)
 
@@ -236,7 +279,30 @@ def create_app(
         log.warning("下载失败 err=%s", type(e).__name__)  # 只记录类型，避免泄露带签名的 URL
         return "下载失败（内部错误）"
 
-    @api.post("/models")
+    @api.post(
+        "/models",
+        tags=[D.TAG_MODELS],
+        summary="注册模型（上传 / 本地路径 / OSS / 直链）",
+        description="""按 Content-Type 分两种用法：
+
+- **`multipart/form-data`**：字段 `file` 上传 `.onnx`。同步校验后入库，返回 **201**；
+  内容与已入库模型相同则返回 **200** 且 `duplicate=true`。
+- **`application/json`**：`{"source": ...}`（或旧写法 `{"server_path": "/abs/path"}`）。
+  - `local`（本地绝对路径，须在 `QS_ALLOWED_MODEL_ROOTS` 内）：同步入库，201/200。
+  - `oss` / `url`：同步做前置检查（bucket/主机白名单、SSRF 防护）后返回 **202**，
+    `status=downloading`；后台下载完成后 `GET /api/v1/models/{id}` 变为 `ready`
+    （或 `failed` 并带 `error`）。下载记录 id 不是 sha256，就绪后用返回中的 `model_id`。
+
+模型以 sha256 内容寻址。请求体超过 `QS_MAX_UPLOAD_MB` 返回 413。""",
+        status_code=201,
+        responses={
+            201: {"model": ModelView, "description": "已入库（上传或本地路径）"},
+            200: {"model": ModelView, "description": "重复模型（duplicate=true）"},
+            202: {"model": ModelView, "description": "OSS/直链：已受理，后台下载中"},
+            **D.errors(400, 401, 403, 404, 413, 503),
+        },
+        openapi_extra=D.upload_request_body("ONNX 模型文件", D.MODEL_JSON_EXAMPLES),
+    )
     async def post_model(request: Request):
         if _is_json(request):
             body = await _body_json(request)
@@ -315,20 +381,41 @@ def create_app(
         m = models.get(model_id)
         return m if m is not None else models.get_pending(model_id)
 
-    @api.get("/models")
+    @api.get(
+        "/models",
+        tags=[D.TAG_MODELS],
+        summary="列出模型",
+        description="返回已入库模型，以及仍在下载中或下载失败的记录（status 区分）。",
+        responses={200: {"model": ModelList}, **D.errors(401)},
+    )
     def list_models():
         items = [_model_view(m) for m in models.list()]
         items += [_model_view(r) for r in models.list_pending() if r["status"] != "ready"]
         return {"models": items}
 
-    @api.get("/models/{model_id}")
+    @api.get(
+        "/models/{model_id}",
+        tags=[D.TAG_MODELS],
+        summary="查询模型 / 下载进度",
+        description="`model_id` 可以是 sha256，也可以是异步下载返回的记录 id。"
+        "下载完成后 `status=ready` 且带 `model_id`（sha256）；失败为 `status=failed` 与 `error`。",
+        responses={200: {"model": ModelView}, **D.errors(401, 404)},
+    )
     def get_model(model_id: str):
         m = _find_model(model_id)
         if m is None:
             raise not_found("模型不存在")
         return _model_view(m)
 
-    @api.delete("/models/{model_id}", status_code=204)
+    @api.delete(
+        "/models/{model_id}",
+        status_code=204,
+        tags=[D.TAG_MODELS],
+        summary="取消下载 / 删除下载记录",
+        description="只针对异步下载记录：下载中则取消，失败则删除记录，返回 204。"
+        "已入库（sha256）的模型不可删除，返回 409。",
+        responses=D.errors(401, 404, 409),
+    )
     def delete_model(model_id: str):
         """取消下载 / 删除下载记录。内容寻址的已入库模型（model_id=sha256）不可删除。"""
         rec = models.get_pending(model_id)
@@ -353,7 +440,29 @@ def create_app(
             out["error"] = m.get("error")
         return out
 
-    @api.post("/calibration-sets")
+    @api.post(
+        "/calibration-sets",
+        tags=[D.TAG_CALIB],
+        summary="注册校准集（上传 zip / 本地 / OSS / 直链）",
+        description="""按 Content-Type 分两种用法：
+
+- **`multipart/form-data`**：字段 `file` 上传图片 zip，安全解压
+  （数量/总字节/压缩比上限）后返回 **201**。
+- **`application/json`**：`{"source": ...}`（或 `{"server_path": ...}`）。
+  - `local`：本地目录或 `.zip`（须在 `QS_ALLOWED_MODEL_ROOTS` 内），同步处理，201。
+  - `oss`：`.zip` 对象，或以 `/` 结尾的前缀（下载其中图片，受 `max_objects` /
+    `max_total_bytes` 限制）；`url`：https `.zip` 直链。前置检查后返回 **202**
+    `status=downloading`，轮询 `GET /api/v1/calibration-sets/{id}`。
+
+支持的图片：jpg/jpeg/png/bmp/webp/tif/tiff。""",
+        status_code=201,
+        responses={
+            201: {"model": CalibrationView, "description": "已就绪"},
+            202: {"model": CalibrationView, "description": "OSS/直链：已受理，后台下载中"},
+            **D.errors(400, 401, 403, 404, 413, 503),
+        },
+        openapi_extra=D.upload_request_body("校准图片 zip", D.CALIB_JSON_EXAMPLES),
+    )
     async def post_calibration(request: Request):
         if _is_json(request):
             body = await _body_json(request)
@@ -395,18 +504,37 @@ def create_app(
                 tmp.unlink(missing_ok=True)
         return JSONResponse(_calib_view(meta), status_code=201)
 
-    @api.get("/calibration-sets")
+    @api.get(
+        "/calibration-sets",
+        tags=[D.TAG_CALIB],
+        summary="列出校准集",
+        description="包括就绪、下载中与下载失败的校准集。",
+        responses={200: {"model": CalibrationList}, **D.errors(401)},
+    )
     def list_calibrations():
         return {"calibration_sets": [_calib_view(m) for m in calibs.list()]}
 
-    @api.get("/calibration-sets/{cid}")
+    @api.get(
+        "/calibration-sets/{cid}",
+        tags=[D.TAG_CALIB],
+        summary="查询校准集 / 下载进度",
+        description="返回图片数、字节数、来源与状态（ready / downloading / failed）。",
+        responses={200: {"model": CalibrationView}, **D.errors(401, 404)},
+    )
     def get_calibration(cid: str):
         m = calibs.get(cid)
         if m is None:
             raise not_found("校准集不存在")
         return _calib_view(m)
 
-    @api.delete("/calibration-sets/{cid}", status_code=204)
+    @api.delete(
+        "/calibration-sets/{cid}",
+        status_code=204,
+        tags=[D.TAG_CALIB],
+        summary="取消下载 / 删除失败的校准集",
+        description="下载中则取消，失败则删除，返回 204。已就绪的校准集不可删除（409）。",
+        responses=D.errors(401, 404, 409),
+    )
     def delete_calibration(cid: str):
         m = calibs.get(cid)
         if m is None:
@@ -417,8 +545,55 @@ def create_app(
         calibs.delete(cid)
 
     # ---- jobs ----
-    @api.post("/jobs", status_code=202)
-    def create_job(body: JobCreate):
+    @api.get(
+        "/job-types",
+        tags=[D.TAG_JOBS],
+        summary="列出任务类型及其 options",
+        description="返回本服务已注册的每种任务类型：所属后端、是否需要 GPU / 校准集、中文说明、"
+        "真实环境验证情况、`options` 的 JSON Schema 与默认值。提交任务前先看这里。",
+        responses={200: {"model": JobTypeList}, **D.errors(401)},
+    )
+    def list_job_types():
+        out = []
+        for t in registry.types():
+            b = registry.for_type(t)
+            schema_fn = getattr(b, "options_schema", None)
+            doc_fn = getattr(b, "job_type_doc", None)
+            schema = schema_fn(t) if schema_fn else {"type": "object"}
+            doc = doc_fn(t) if doc_fn else {}
+            out.append(
+                {
+                    "type": t,
+                    "backend": b.name,
+                    "requires_gpu": bool(b.requires_gpu),
+                    "requires_calibration": bool(doc.get("requires_calibration", False)),
+                    "description": doc.get("description", ""),
+                    "verification": doc.get("verification", "未知"),
+                    "options_schema": schema,
+                    "defaults": defaults_of(schema),
+                }
+            )
+        return {"job_types": out}
+
+    @api.post(
+        "/jobs",
+        status_code=202,
+        tags=[D.TAG_JOBS],
+        summary="提交任务（异步）",
+        description="""校验后入队，立即返回 **202** 与 `status=queued` 的任务；之后轮询
+`GET /api/v1/jobs/{job_id}`。
+
+- `type`：任务类型；每种类型的 `options` JSON Schema、默认值、是否需要 `calibration_id`
+  见 **`GET /api/v1/job-types`**。未知 options 键会被拒绝（400）。
+- `model_id`：已就绪模型的 sha256（异步下载的记录 id 在就绪后也可用）。
+- 错误：400 类型/options 不合法；404 模型或校准集不存在；409 模型/校准集尚未就绪或下载失败。
+- TensorRT 任务（`tensorrt_build` / `tensorrt_ptq`）走 GPU 信号量，**未经真机验证**。""",
+        responses={
+            202: {"model": Job, "description": "已入队"},
+            **D.errors(400, 401, 404, 409, 422),
+        },
+    )
+    def create_job(body: Annotated[JobCreate, Body(openapi_examples=D.JOB_EXAMPLES)]):
         backend = registry.for_type(body.type)
         if backend is None:
             raise bad_request(f"未知任务类型 {body.type!r}，已注册类型: {registry.types()}")
@@ -441,7 +616,13 @@ def create_app(
             raise bad_request(f"options 不合法: {e}") from e
         return manager.submit(body.type, sha, body.calibration_id, options)
 
-    @api.get("/jobs")
+    @api.get(
+        "/jobs",
+        tags=[D.TAG_JOBS],
+        summary="列出任务",
+        description="按创建时间倒序，可按 status / type 过滤。",
+        responses={200: {"model": JobList}, **D.errors(401, 422)},
+    )
     def list_jobs(
         status: str | None = None,
         type: str | None = None,
@@ -455,31 +636,82 @@ def create_app(
             raise not_found("任务不存在")
         return j
 
-    @api.get("/jobs/{job_id}")
+    @api.get(
+        "/jobs/{job_id}",
+        tags=[D.TAG_JOBS],
+        summary="查询任务状态与结果",
+        description="`status`：queued → running → succeeded / failed / cancelled。成功时 `result` "
+        "为后端摘要（精度对比、测速等）；失败时 `error` 与 `error_reason`"
+        "（timeout / server_restarted / backend_error 等）。",
+        responses={200: {"model": Job}, **D.errors(401, 404)},
+    )
     def get_job(job_id: str):
         return _job(job_id)
 
-    @api.get("/jobs/{job_id}/logs", response_class=PlainTextResponse)
+    @api.get(
+        "/jobs/{job_id}/logs",
+        response_class=PlainTextResponse,
+        tags=[D.TAG_JOBS],
+        summary="任务日志（纯文本）",
+        description="返回任务日志最后 `tail` 行（text/plain）。",
+        responses={200: {"content": {"text/plain": {}}}, **D.errors(401, 404, 422)},
+    )
     def get_logs(job_id: str, tail: int = Query(200, ge=1, le=100000)):
         _job(job_id)
         return PlainTextResponse(manager.tail_log(job_id, tail))
 
-    @api.get("/jobs/{job_id}/artifacts")
+    @api.get(
+        "/jobs/{job_id}/artifacts",
+        tags=[D.TAG_JOBS],
+        summary="列出任务产物",
+        description="产物文件名、字节数与 sha256。",
+        responses={200: {"model": ArtifactList}, **D.errors(401, 404)},
+    )
     def list_artifacts(job_id: str):
         _job(job_id)
         return {"artifacts": manager.list_artifacts(job_id)}
 
-    @api.get("/jobs/{job_id}/artifacts/{name}")
+    @api.get(
+        "/jobs/{job_id}/artifacts/{name}",
+        tags=[D.TAG_JOBS],
+        summary="下载任务产物",
+        description="以附件形式下载单个产物（文件名只允许单层安全字符，否则 400）。",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "description": "产物文件",
+                "content": {
+                    "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+                },
+            },
+            **D.errors(400, 401, 404),
+        },
+    )
     def get_artifact(job_id: str, name: str):
         _job(job_id)
         p = manager.artifact_path(job_id, name)
         return FileResponse(p, filename=p.name)
 
-    @api.post("/jobs/{job_id}/cancel")
+    @api.post(
+        "/jobs/{job_id}/cancel",
+        tags=[D.TAG_JOBS],
+        summary="取消任务",
+        description="取消排队中或运行中的任务（运行中会杀掉整个子进程组），返回任务当前状态。"
+        "已结束的任务返回 409。",
+        responses={200: {"model": Job}, **D.errors(401, 404, 409)},
+    )
     def cancel_job(job_id: str):
         return manager.cancel(job_id)
 
-    @api.delete("/jobs/{job_id}", status_code=204)
+    @api.delete(
+        "/jobs/{job_id}",
+        status_code=204,
+        tags=[D.TAG_JOBS],
+        summary="删除任务",
+        description="删除已结束任务的记录、日志与产物，返回 204。"
+        "未结束的任务返回 409（请先取消）。",
+        responses=D.errors(401, 404, 409),
+    )
     def delete_job(job_id: str):
         manager.delete(job_id)
 
