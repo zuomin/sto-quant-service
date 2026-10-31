@@ -5,6 +5,7 @@ import { JobDetail } from "./pages/JobDetail";
 import { Jobs } from "./pages/Jobs";
 import { Models } from "./pages/Models";
 import { Shell } from "./pages/Shell";
+import { Wizard } from "./pages/Wizard";
 
 function Missing() {
   return (
@@ -21,6 +22,7 @@ export function App() {
   return (
     <Routes>
       <Route path="/" element={<Home />} />
+      <Route path="/jobs/new/:type" element={<Wizard />} />
       <Route path="/jobs" element={<Jobs />} />
       <Route path="/jobs/:id" element={<JobDetail />} />
       <Route path="/models" element={<Models />} />
