@@ -7,3 +7,7 @@ __pycache__/
 .ruff_cache/
 build/
 dist/
+node_modules/
+web/node_modules/
+web/.env*.local
+web/dist/
