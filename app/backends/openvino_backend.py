@@ -22,6 +22,7 @@ from ..preprocess import (
     preprocess_image,
     select_images,
 )
+from . import option_schema as S
 from .base import JobCancelled, JobContext, JobResult, JobTimeout, OptionsError
 
 CONVERT = "openvino_convert"
@@ -42,6 +43,82 @@ PTQ_KEYS = COMMON_KEYS | {
     "target_device", "compress_weights_fp16", "benchmark_runs",
 }  # fmt: skip
 LAYOUT_RE = re.compile(r"^[NCHWDT?.]{2,8}$|^\[[A-Za-z0-9,.?]+\]$")
+
+_COMMON_PROPS = {
+    "input_shape": S.shape("固定输入形状：正整数列表，或 {输入名: 正整数列表}"),
+    "input_name": S.string("多输入模型时指定图片输入名"),
+    "preprocess": S.PREPROCESS,
+    "shuffle_seed": S.integer("图片打乱种子（确定性）", 0, -(2**31), 2**31),
+    "parity_images": S.integer("ONNX vs IR 输出对比使用的图片数（0=跳过）", 8, 0, 5000),
+}
+OPTIONS_SCHEMAS = {
+    CONVERT: S.obj(
+        {
+            **_COMMON_PROPS,
+            "precision": S.enum("IR 权重精度（fp16 = 压缩权重为 FP16）", ("fp32", "fp16"), "fp16"),
+            "reshape_batch": S.integer("把 batch 维固定为该值", None, 1, 4096),
+            "layout": S.string("输入布局，如 NCHW / NHWC", pattern=LAYOUT_RE.pattern),
+            "mean_values": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {"type": "number"},
+                "description": "烘入 IR 的均值（长度 1 或 3）",
+            },
+            "scale_values": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {"type": "number", "exclusiveMinimum": 0},
+                "description": "烘入 IR 的缩放（长度 1 或 3，> 0）",
+            },
+            "device_check": S.boolean("转换后在 CPU 上编译并跑一次推理自检", True),
+        },
+        "openvino_convert 的 options（均可省略）",
+    ),
+    PTQ: S.obj(
+        {
+            **_COMMON_PROPS,
+            "preset": S.enum("NNCF 量化预设", ("performance", "mixed"), "performance"),
+            "subset_size": S.integer("NNCF 校准样本数上限", 300, 1, 100000),
+            "model_type": S.enum("模型类型提示", ("none", "transformer"), "none"),
+            "fast_bias_correction": S.boolean("使用快速 bias 校正", True),
+            "ignored_scope": {
+                "type": "object",
+                "additionalProperties": False,
+                "minProperties": 1,
+                "description": "不量化的节点：names（节点名）/ patterns（正则）/ types（算子类型）",
+                "properties": {
+                    k: {"type": "array", "items": {"type": "string", "minLength": 1}}
+                    for k in ("names", "patterns", "types")
+                },
+            },
+            "target_device": S.enum(
+                "NNCF 目标设备（仅影响量化配置；只验证过 cpu）",
+                ("cpu", "gpu", "npu", "any"),
+                "cpu",
+            ),
+            "compress_weights_fp16": S.boolean("保存 IR 时把未量化权重压缩为 FP16", True),
+            "benchmark_runs": S.integer("CPU 粗略测速次数（0=跳过，仅供参考）", 30, 0, 1000),
+        },
+        "openvino_ptq 的 options（均可省略）",
+    ),
+}
+JOB_TYPE_DOCS = {
+    CONVERT: {
+        "description": "ONNX 转 OpenVINO IR（FP32 或 FP16 压缩权重，CPU）。calibration_id 可选"
+        "（提供时用于 ONNX vs IR 输出对比）。",
+        "verification": "已在 Mac 上用真实 OpenVINO 2026.4.1 与 2025.2.0 验证",
+        "requires_calibration": False,
+    },
+    PTQ: {
+        "description": "NNCF INT8 训练后量化，输出 IR（CPU）。"
+        "必须提供 calibration_id，需要安装 NNCF。",
+        "verification": "已在 Mac 上用 OpenVINO 2026.4.1 + NNCF 3.4.0、"
+        "OpenVINO 2025.2.0 + NNCF 2.17.0 验证；GPU/NPU 未验证",
+        "requires_calibration": True,
+    },
+}
 
 
 def _import_nncf():
@@ -120,6 +197,12 @@ class OpenVinoBackend:
         from ..capabilities import openvino_info
 
         return openvino_info()
+
+    def options_schema(self, job_type: str) -> dict[str, Any]:
+        return OPTIONS_SCHEMAS[job_type]
+
+    def job_type_doc(self, job_type: str) -> dict[str, Any]:
+        return JOB_TYPE_DOCS[job_type]
 
     # ------------------------------------------------------------ validate
     def validate(self, job_type: str, options: dict[str, Any]) -> dict[str, Any]:

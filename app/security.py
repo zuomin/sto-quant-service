@@ -7,8 +7,10 @@ import re
 import stat
 import zipfile
 from pathlib import Path, PurePosixPath
+from typing import Annotated
 
-from fastapi import Header
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .errors import ApiError, bad_request
 
@@ -23,8 +25,21 @@ def token_ok(expected: str, given: str | None) -> bool:
     return hmac.compare_digest(expected.encode(), given.encode())
 
 
+# 仅用于 OpenAPI：声明 components.securitySchemes.BearerAuth，让 Swagger UI 出现 Authorize 按钮。
+# auto_error=False：它从不拒绝请求，真正的校验仍由下面的 dep 完成（错误格式/常量时间比较不变）。
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    scheme_name="BearerAuth",
+    description="填入 QS_API_TOKEN（不带 Bearer 前缀），请求头为 Authorization: Bearer <令牌>",
+)
+
+
 def make_auth_dependency(token: str | None, allow_no_auth: bool):
-    def dep(authorization: str | None = Header(default=None)) -> None:
+    def dep(
+        request: Request,
+        _doc: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    ) -> None:
+        authorization = request.headers.get("authorization")
         if token is None:
             if allow_no_auth:
                 return
