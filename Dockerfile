@@ -24,6 +24,7 @@ RUN python3 -m pip --version >/dev/null 2>&1 || \
 COPY pyproject.toml README.md ./
 COPY app ./app
 COPY scripts ./scripts
+COPY web/dist ./web/dist
 RUN python3 -m pip install --no-cache-dir . \
     && (python3 -c 'import onnxruntime' >/dev/null 2>&1 \
         && echo "onnxruntime 已存在，不重装" \

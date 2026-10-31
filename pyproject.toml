@@ -21,13 +21,24 @@ dependencies = [
 ort = ["onnxruntime"]
 openvino = ["openvino", "nncf"]
 oss = ["oss2"]
-dev = ["pytest>=7", "httpx>=0.25", "ruff>=0.1.9", "onnxruntime", "oss2"]
+dev = [
+    "pytest>=7",
+    "httpx>=0.25",
+    "ruff>=0.1.9",
+    "onnxruntime",
+    "oss2",
+    "openapi-spec-validator>=0.7",
+]
 
 [project.scripts]
 sto-quant-serve = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.package-data]
+# 离线 Swagger UI / ReDoc 静态资源（见 app/static/docs/README.md）
+app = ["static/docs/*", "static/docs/licenses/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

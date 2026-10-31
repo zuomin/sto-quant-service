@@ -300,6 +300,7 @@ curl -s -H "$H" -o model.xml localhost:8000/api/v1/jobs/<job_id>/artifacts/model
 | `QS_MAX_CONCURRENT_DOWNLOADS` | 2 | 同时进行的后台下载数 |
 | `QS_ENABLE_FAKE_BACKEND` | 0 | 注册测试用假后端 |
 | `QS_HOST` / `QS_PORT` / `QS_LOG_LEVEL` | `0.0.0.0` / 8000 / info | 监听参数 |
+| `QS_STATIC_DIR` | 空 | 非空时作为前端静态目录；空则用当前工作目录下的 `web/dist`。目录中没有 `index.html` 时不托管页面 |
 
 ## 快速开始
 
@@ -319,6 +320,22 @@ curl -s -H "$H" "localhost:8000/api/v1/jobs/<job_id>/logs?tail=100"
 ```
 
 开发：`.venv/bin/pytest -q`，`.venv/bin/ruff check .`。
+
+## 界面
+
+本地开两个终端。API 在仓库根目录启动。前端开发服务器把 `/api` 和 `/healthz` 代理到 `127.0.0.1:8000`。把令牌写进 `web/.env.local`（从 `web/.env.example` 复制），不要提交。
+
+```bash
+# API
+export QS_API_TOKEN=dev-token QS_DATA_DIR=./data
+.venv/bin/sto-quant-serve
+
+# web/.env.local
+# VITE_QS_API_TOKEN=dev-token
+npm --prefix web run dev
+```
+
+上面注释行是 `web/.env.local` 的内容，不是 shell 导出。生产构建先执行 `npm --prefix web ci && npm --prefix web run build`（生成 gitignore 的 `web/dist`），再 `docker build`。镜像构建不安装 Node。没有 `web/dist` 时 `COPY web/dist` 会使镜像构建失败。
 
 ## 验证状态
 

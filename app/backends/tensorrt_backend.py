@@ -30,6 +30,7 @@ from ..preprocess import (
     preprocess_image,
     select_images,
 )
+from . import option_schema as S
 from .base import JobCancelled, JobContext, JobResult, JobTimeout, OptionsError
 
 BUILD = "tensorrt_build"
@@ -77,6 +78,88 @@ EXTRA_ALLOWED_FLAGS = {
 _EXTRA_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:,+*\-]{1,200}$")
 _NAME_BAD = re.compile(r"[,\s]")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_SHAPE_DESC = "优化 profile 形状：正整数列表（单输入，配合 input_name）或 {输入名: 正整数列表}；"
+_LAYER_MAP = {
+    "type": "object",
+    "minProperties": 1,
+    "additionalProperties": {"type": "string", "enum": list(LAYER_DTYPES)},
+}
+_COMMON_PROPS = {
+    "min_shape": S.shape(_SHAPE_DESC + "min/opt/max 必须同时提供"),
+    "opt_shape": S.shape(_SHAPE_DESC + "min/opt/max 必须同时提供"),
+    "max_shape": S.shape(_SHAPE_DESC + "min/opt/max 必须同时提供"),
+    "input_name": S.string("单输入简写形状时对应的输入名"),
+    "workspace_mib": S.integer("构建工作区上限（MiB）", 4096, 16, 1048576),
+    "timing_cache": S.boolean("使用/保存 timing cache", True),
+    "builder_optimization_level": S.integer("构建优化级别（缺省用 TensorRT 默认）", None, 0, 5),
+    "export_layer_info": S.boolean("导出逐层信息（层精度/融合）", True),
+    "verbose": S.boolean("trtexec --verbose", False),
+    "benchmark": S.boolean("构建后粗略测速（仅供参考）", True),
+    "benchmark_iterations": S.integer("测速迭代次数", 200, 1, 100000),
+    "benchmark_warmup_ms": S.integer("测速预热毫秒", 500, 0, 60000),
+    "benchmark_duration_s": S.integer("测速最短时长（秒）", 3, 0, 600),
+    "parity_images": S.integer("ONNX vs 引擎输出对比的图片数（0=跳过）", 4, 0, 64),
+    "shuffle_seed": S.integer("图片打乱种子（确定性）", 0, -(2**31), 2**31),
+    "fp16_fallback": S.boolean("INT8 构建时允许回退 FP16", True),
+    "preprocess": S.PREPROCESS,
+    "calibration_cache_job_id": S.string(
+        "复用某个已成功 tensorrt_ptq 任务的校准缓存（任务 id）", pattern=_JOB_ID_RE.pattern
+    ),
+}
+OPTIONS_SCHEMAS = {
+    BUILD: S.obj(
+        {
+            **_COMMON_PROPS,
+            "precision": S.enum("构建精度", PRECISIONS, "fp16"),
+            "int8_mode": S.enum(
+                "INT8 方式（仅 precision=int8/best）：auto 自动判断，explicit_qdq 显式 QDQ 模型，"
+                "calib_cache 使用 calibration_cache_job_id 的校准缓存",
+                INT8_MODES,
+                "auto",
+            ),
+            "precision_constraints": S.enum(
+                "逐层精度约束（layer_precisions/layer_output_types 需要 obey 或 prefer）",
+                ("none", "obey", "prefer"),
+                "none",
+            ),
+            "layer_precisions": _LAYER_MAP | {"description": "{层名: fp32|fp16|int8}"},
+            "layer_output_types": _LAYER_MAP | {"description": "{层名: fp32|fp16|int8}"},
+            "sparsity": S.enum("结构化稀疏", ("disable", "enable", "force"), "disable"),
+            "extra_trtexec_args": S.str_list(
+                "额外 trtexec 参数（白名单：" + ", ".join(sorted(EXTRA_ALLOWED_FLAGS)) + "）", []
+            ),
+        },
+        "tensorrt_build 的 options（均可省略）",
+    ),
+    PTQ: S.obj(
+        {
+            **_COMMON_PROPS,
+            "calibration_algorithm": S.enum("INT8 校准算法", CALIB_ALGOS, "entropy2"),
+            "batch_size": S.integer("校准 batch（缺省按 profile/模型推断）", None, 1, 1024),
+            "max_images": S.integer("最多使用的校准图片数", 500, 1, 100000),
+        },
+        "tensorrt_ptq 的 options（均可省略）",
+    ),
+}
+_UNVERIFIED = (
+    "未在真实 TensorRT/GPU 上验证（仅用假 trtexec / 假 tensorrt 模块测试），"
+    "见 docs/TENSORRT_TESTING.md"
+)
+JOB_TYPE_DOCS = {
+    BUILD: {
+        "description": "trtexec 构建 TensorRT 引擎：FP32/FP16/显式 QDQ INT8/校准缓存 INT8，"
+        "支持动态形状、粗略测速、输出对比与逐层信息。calibration_id 可选（用于输出对比）。",
+        "verification": _UNVERIFIED,
+        "requires_calibration": False,
+    },
+    PTQ: {
+        "description": "TensorRT Python API 隐式 INT8 校准（子进程 worker），输出引擎与校准缓存。"
+        "必须提供 calibration_id。",
+        "verification": _UNVERIFIED,
+        "requires_calibration": True,
+    },
+}
 
 
 # ---------------------------------------------------------------- 小工具
@@ -317,6 +400,12 @@ class TensorRtBackend:
         from ..capabilities import tensorrt_info
 
         return tensorrt_info(self.settings.tensorrt_root)
+
+    def options_schema(self, job_type: str) -> dict[str, Any]:
+        return OPTIONS_SCHEMAS[job_type]
+
+    def job_type_doc(self, job_type: str) -> dict[str, Any]:
+        return JOB_TYPE_DOCS[job_type]
 
     # ------------------------------------------------------------ validate
     def validate(self, job_type: str, options: dict[str, Any]) -> dict[str, Any]:

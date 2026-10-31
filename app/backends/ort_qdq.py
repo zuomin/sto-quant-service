@@ -20,6 +20,7 @@ from ..preprocess import (
     preprocess_image,
     select_images,
 )
+from . import option_schema as S
 from .base import JobCancelled, JobContext, JobResult, JobTimeout, OptionsError
 
 JOB_TYPE = "onnx_qdq_ptq"
@@ -73,6 +74,59 @@ KNOWN_KEYS = {
     "layer_report", "layer_report_top_n", "layer_report_images",
 }  # fmt: skip
 
+_BY_TARGET = "缺省随 target 预设"
+OPTIONS_SCHEMA = S.obj(
+    {
+        "target": S.enum("量化预设（决定类型/对称性/逐通道等默认值）", sorted(PRESETS), "tensorrt"),
+        "calibrate_method": S.enum("校准方法", CALIB_METHODS, "minmax"),
+        "percentile": S.number(
+            "百分位（仅 calibrate_method=percentile 时有效，缺省 99.999），范围 (50, 100]",
+            exclusiveMinimum=50,
+            maximum=100,
+        ),
+        "per_channel": {"type": "boolean", "description": f"权重逐通道量化（{_BY_TARGET}）"},
+        "activation_type": {
+            "type": "string",
+            "enum": ["int8", "uint8"],
+            "description": f"激活量化类型（{_BY_TARGET}）",
+        },
+        "weight_type": {
+            "type": "string",
+            "enum": ["int8", "uint8"],
+            "description": f"权重量化类型（{_BY_TARGET}）",
+        },
+        "symmetric_activation": {"type": "boolean", "description": f"激活对称（{_BY_TARGET}）"},
+        "symmetric_weight": {"type": "boolean", "description": f"权重对称（{_BY_TARGET}）"},
+        "quantize_bias": {"type": "boolean", "description": f"量化 bias（{_BY_TARGET}）"},
+        "op_types_to_quantize": S.str_list(
+            "要量化的算子类型（需为当前 ORT 支持的算子）", list(DEFAULT_OPS)
+        ),
+        "nodes_to_exclude": S.str_list("按节点名排除量化", []),
+        "exclude_regex": S.str_list("按节点名正则排除量化", []),
+        "exclude_output_producers": S.boolean("排除直接产生图输出的节点", False),
+        "max_images": S.integer("最多使用的校准图片数", 200, 1, 5000),
+        "shuffle_seed": S.integer("图片打乱种子（确定性）", 0, -(2**31), 2**31),
+        "input_name": S.string("多输入模型时指定图片输入名"),
+        "input_shape": S.shape("覆盖输入形状 [N,C,H,W]（4 个正整数）", allow_map=False)
+        | {"minItems": 4, "maxItems": 4},
+        "preprocess": S.PREPROCESS,
+        "skip_preprocess_optimization": S.boolean("跳过 ORT quant_pre_process 优化", False),
+        "parity_images": S.integer("FP32 vs 量化输出对比使用的图片数（0=跳过）", 16, 0, 5000),
+        "layer_report": S.boolean("生成逐层误差报告", True),
+        "layer_report_top_n": S.integer("报告中列出误差最大的层数", 10, 1, 1000),
+        "layer_report_images": S.integer("逐层报告使用的图片数", PARITY_LAYER_IMAGES, 1, 64),
+    },
+    "onnx_qdq_ptq 的 options（均可省略）",
+)
+JOB_TYPE_DOCS = {
+    JOB_TYPE: {
+        "description": "ONNX Runtime 静态量化，输出 QDQ 格式 ONNX（CPU 运行）。"
+        "需要 calibration_id。",
+        "verification": "已在 Mac 上用 ONNX Runtime 1.23.2 与 1.19.2 验证",
+        "requires_calibration": True,
+    }
+}
+
 
 def _version_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
@@ -117,6 +171,12 @@ class OrtQdqBackend:
             return {"onnxruntime": ort.__version__, "targets": sorted(PRESETS)}
         except Exception as e:  # noqa: BLE001
             return {"available": False, "reason": str(e)[:200]}
+
+    def options_schema(self, job_type: str) -> dict[str, Any]:
+        return OPTIONS_SCHEMA
+
+    def job_type_doc(self, job_type: str) -> dict[str, Any]:
+        return JOB_TYPE_DOCS[job_type]
 
     # ------------------------------------------------------------ validate
     def validate(self, job_type: str, options: dict[str, Any]) -> dict[str, Any]:

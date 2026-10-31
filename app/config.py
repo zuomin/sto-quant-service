@@ -68,6 +68,8 @@ class Settings:
     download_connect_timeout: float = 10
     download_read_timeout: float = 60
     max_concurrent_downloads: int = 2
+    # 接口文档：/docs、/redoc、/openapi.json（QS_DOCS_ENABLED=0 全部关闭）
+    docs_enabled: bool = True
 
     @property
     def max_upload_bytes(self) -> int:
@@ -103,6 +105,7 @@ class Settings:
             allow_http_downloads=_truthy(env.get("QS_ALLOW_HTTP_DOWNLOADS")),
             download_timeout_seconds=_int(env, "QS_DOWNLOAD_TIMEOUT_SECONDS", 3600),
             max_concurrent_downloads=_int(env, "QS_MAX_CONCURRENT_DOWNLOADS", 2),
+            docs_enabled=_truthy(env.get("QS_DOCS_ENABLED") or "1"),
         )
         s.validate()
         return s

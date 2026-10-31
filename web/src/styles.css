@@ -1,0 +1,132 @@
+:root {
+  color: #111111;
+  background: #f7f6f4;
+  font-family: "PingFang SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.75;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: #f7f6f4;
+  color: #111111;
+}
+
+.column {
+  max-width: 40rem;
+  margin: 4rem auto;
+  padding: 0 1.25rem;
+}
+
+h1, h2 {
+  font-size: 1.25rem;
+  font-weight: 500;
+  line-height: 1.4;
+  margin: 0 0 1rem;
+}
+
+p { margin: 0 0 0.75rem; }
+
+a { color: #111111; }
+
+button,
+input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid #111111;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0.35rem 0.6rem;
+}
+
+input[type="file"] {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+button:hover,
+a:hover { text-decoration: underline; }
+
+button { font-weight: 500; }
+
+button:hover {
+  background: transparent;
+  color: inherit;
+}
+
+button:disabled,
+button:disabled:hover { text-decoration: none; }
+
+:focus-visible {
+  outline: 1px solid #111111;
+  outline-offset: 2px;
+}
+
+.note, .status { color: #6e6e6e; font-size: 0.875rem; }
+.secondary { color: #6e6e6e; font-size: 1rem; }
+
+header { margin-bottom: 1.5rem; }
+header .brand { font-weight: 500; }
+nav, footer { display: flex; gap: 1rem; margin-top: 0.75rem; }
+nav a, footer a { font-weight: 400; }
+nav a.current { font-weight: 500; }
+
+.entries { list-style: none; padding: 0; margin: 0; }
+.entry {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid #e4e2de;
+  color: #111111;
+  text-decoration: none;
+}
+.row {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 0.6fr 0.8fr auto;
+  gap: 0.75rem;
+  align-items: baseline;
+  padding: 0.6rem 0;
+  border-bottom: 1px solid #e4e2de;
+  color: #111111;
+  text-decoration: none;
+}
+.actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+.field, .inline { display: block; margin: 0.75rem 0; }
+.inline { display: flex; gap: 0.5rem; align-items: baseline; }
+.text-button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin-right: 1rem;
+  font-weight: 400;
+}
+.text-button.current { font-weight: 500; }
+select, .field input { width: 100%; }
+.filters { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+hr { border: 0; border-top: 1px solid #e4e2de; margin: 1.25rem 0; }
+pre.log {
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  border: 1px solid #e4e2de;
+  padding: 0.75rem;
+  margin: 0 0 0.75rem;
+  font: inherit;
+}
+dl { margin: 0; }
+dt { color: #6e6e6e; font-size: 0.875rem; }
+dd { margin: 0 0 0.75rem; }
+summary { font-weight: 400; }
